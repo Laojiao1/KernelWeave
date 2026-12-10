@@ -1,0 +1,4 @@
+config.kw_source_root = r"@CMAKE_SOURCE_DIR@"
+config.kw_build_root = r"@CMAKE_BINARY_DIR@"
+config.kw_llvm_root = r"@KW_LLVM_ROOT@"
+lit_config.load_config(config, config.kw_source_root + "/test/lit.cfg.py")

@@ -1,0 +1,50 @@
+#include "kernels.h"
+
+namespace kw::runtime {
+namespace {
+
+constexpr int kThreads = 256;
+
+__global__ void bias_add_fp32_kernel(const float* __restrict__ input,
+                                     const float* __restrict__ bias,
+                                     float* __restrict__ output,
+                                     int M, int N) {
+    const int64_t total = static_cast<int64_t>(M) * N;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        // 2D 行主序下按列广播：列号 col = idx % N。
+        const int col = static_cast<int>(idx % N);
+        output[idx] = input[idx] + bias[col];
+    }
+}
+
+__global__ void relu_fp32_kernel(const float* __restrict__ input,
+                                 float* __restrict__ output,
+                                 int64_t total_elems) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total_elems) {
+        const float v = input[idx];
+        output[idx] = v > 0.0f ? v : 0.0f;
+    }
+}
+
+}  // namespace
+
+cudaError_t launch_bias_add_fp32(const float* input, const float* bias, float* output,
+                                 int M, int N, cudaStream_t stream) {
+    const int64_t total = static_cast<int64_t>(M) * N;
+    if (total == 0) return cudaSuccess;
+    const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
+    bias_add_fp32_kernel<<<blocks, kThreads, 0, stream>>>(input, bias, output, M, N);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_relu_fp32(const float* input, float* output,
+                             int64_t total_elems, cudaStream_t stream) {
+    if (total_elems == 0) return cudaSuccess;
+    const int blocks = static_cast<int>((total_elems + kThreads - 1) / kThreads);
+    relu_fp32_kernel<<<blocks, kThreads, 0, stream>>>(input, output, total_elems);
+    return cudaGetLastError();
+}
+
+}  // namespace kw::runtime

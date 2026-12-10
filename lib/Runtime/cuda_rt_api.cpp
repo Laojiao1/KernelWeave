@@ -1,0 +1,142 @@
+#include "KernelWeave/Common/ABI.h"
+#include "KernelWeave/Common/GemmDispatchPolicy.h"
+#include "kernels/kernels.h"
+
+#include <cuda_runtime.h>
+
+#include <cstdio>
+#include <cstring>
+
+
+namespace {
+
+// 校验张量描述符是否为行主序连续存储，避免把非连续视图静默当连续内存算错。
+bool is_contiguous(const KwTensorDesc* t) {
+    if (!t || !t->data || t->rank < 1 || t->rank > 4) return false;
+    int64_t expected_stride = 1;
+    for (int i = t->rank - 1; i >= 0; --i) {
+        if (t->sizes[i] <= 0) return false;
+        if (t->strides[i] != expected_stride) return false;
+        expected_stride *= t->sizes[i];
+    }
+    return true;
+}
+
+int32_t check_cuda(cudaError_t err, const char* op_name) {
+    if (err == cudaSuccess) return KW_OK;
+    std::fprintf(stderr, "[KernelWeave RT] %s failed: %s\n", op_name, cudaGetErrorString(err));
+    return KW_ERR_CUDA;
+}
+
+}  // namespace
+
+extern "C" {
+
+int32_t kw_rt_alloc(int64_t nbytes, void* stream, void** out_ptr) {
+    if (!out_ptr || nbytes < 0) return KW_ERR_INVALID_ARG;
+    if (nbytes == 0) {
+        *out_ptr = nullptr;
+        return KW_OK;
+    }
+    return check_cuda(
+        cudaMallocAsync(out_ptr, static_cast<size_t>(nbytes), static_cast<cudaStream_t>(stream)),
+        "cudaMallocAsync");
+}
+
+int32_t kw_rt_free(void* ptr, void* stream) {
+    if (!ptr) return KW_OK;
+    return check_cuda(cudaFreeAsync(ptr, static_cast<cudaStream_t>(stream)), "cudaFreeAsync");
+}
+
+int32_t kw_rt_lookup_weight(const KwWeightTable* table, const char* name, void** out_ptr) {
+    if (!table || !name || !out_ptr) return KW_ERR_INVALID_ARG;
+    for (int32_t i = 0; i < table->count; ++i) {
+        // 按照权重名匹配，找到后把对应的设备指针写回
+        if (table->entries[i].name && std::strcmp(table->entries[i].name, name) == 0) {
+            *out_ptr = table->entries[i].desc.data;
+            return KW_OK;
+        }
+    }
+    std::fprintf(stderr, "[KernelWeave RT] weight not found: %s\n", name);
+    return KW_ERR_WEIGHT_NOT_FOUND;
+}
+
+int32_t kw_rt_gemm(const KwTensorDesc* a, const KwTensorDesc* b, const KwTensorDesc* c,
+                   int32_t transpose_b, int32_t candidate, void* stream) {
+    if (!is_contiguous(a) || !is_contiguous(b) || !is_contiguous(c)) return KW_ERR_INVALID_ARG;
+    if (a->rank != 2 || b->rank != 2 || c->rank != 2) return KW_ERR_INVALID_ARG;
+
+    const int64_t M = a->sizes[0];
+    const int64_t K = a->sizes[1];
+    const int64_t N = transpose_b ? b->sizes[0] : b->sizes[1];
+    const int64_t b_K = transpose_b ? b->sizes[1] : b->sizes[0];
+    if (b_K != K || c->sizes[0] != M || c->sizes[1] != N) return KW_ERR_INVALID_ARG;
+
+    const auto input_dtype = static_cast<KwDType>(a->dtype);
+    if (b->dtype != a->dtype || c->dtype != KW_F32) return KW_ERR_UNSUPPORTED;
+
+    // 若调用方传 AUTO，复用共享策略表决定候选实现；V1 先支持 FP32 tiled，V2 接入 FP16 WMMA。
+    KwGemmCandidate selected = static_cast<KwGemmCandidate>(candidate);
+    if (selected == KW_GEMM_AUTO) {
+        selected = kw::selectGemmCandidate(input_dtype, transpose_b != 0, M, N, K);
+    }
+
+    if (input_dtype == KW_F32 && selected == KW_GEMM_TILED) {
+        return check_cuda(
+            kw::runtime::launch_gemm_fp32(
+                static_cast<const float*>(a->data),
+                static_cast<const float*>(b->data),
+                static_cast<float*>(c->data),
+                static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                transpose_b != 0, static_cast<cudaStream_t>(stream)),
+            "launch_gemm_fp32");
+    }
+
+    std::fprintf(stderr, "[KernelWeave RT] unsupported gemm dtype=%d candidate=%s\n",
+                a->dtype, kw::gemmCandidateName(selected));
+    return KW_ERR_UNSUPPORTED;
+}
+
+int32_t kw_rt_bias_add(const KwTensorDesc* input, const KwTensorDesc* bias,
+                       const KwTensorDesc* output, void* stream) {
+    if (!is_contiguous(input) || !is_contiguous(bias) || !is_contiguous(output)) {
+        return KW_ERR_INVALID_ARG;
+    }
+    if (input->rank != 2 || bias->rank != 1 || output->rank != 2) return KW_ERR_INVALID_ARG;
+    if (input->sizes[0] != output->sizes[0] || input->sizes[1] != output->sizes[1] ||
+        bias->sizes[0] != input->sizes[1]) {
+        return KW_ERR_INVALID_ARG;
+    }
+    if (input->dtype != KW_F32 || bias->dtype != KW_F32 || output->dtype != KW_F32) {
+        return KW_ERR_UNSUPPORTED;
+    }
+
+    return check_cuda(
+        kw::runtime::launch_bias_add_fp32(
+            static_cast<const float*>(input->data),
+            static_cast<const float*>(bias->data),
+            static_cast<float*>(output->data),
+            static_cast<int>(input->sizes[0]), static_cast<int>(input->sizes[1]),
+            static_cast<cudaStream_t>(stream)),
+        "launch_bias_add_fp32");
+}
+
+int32_t kw_rt_relu(const KwTensorDesc* input, const KwTensorDesc* output, void* stream) {
+    if (!is_contiguous(input) || !is_contiguous(output)) return KW_ERR_INVALID_ARG;
+    if (input->rank != output->rank) return KW_ERR_INVALID_ARG;
+    int64_t total = 1;
+    for (int i = 0; i < input->rank; ++i) {
+        if (input->sizes[i] != output->sizes[i]) return KW_ERR_INVALID_ARG;
+        total *= input->sizes[i];
+    }
+    if (input->dtype != KW_F32 || output->dtype != KW_F32) return KW_ERR_UNSUPPORTED;
+
+    return check_cuda(
+        kw::runtime::launch_relu_fp32(
+            static_cast<const float*>(input->data),
+            static_cast<float*>(output->data),
+            total, static_cast<cudaStream_t>(stream)),
+        "launch_relu_fp32");
+}
+
+}  // extern "C"

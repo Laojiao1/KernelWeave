@@ -1,0 +1,30 @@
+# 构建产物与临时目录
+build/
+build_model/
+artifacts/
+.tools/
+
+# 编译与链接二进制制品
+*.o
+*.a
+*.so
+*.out
+*.ll
+*.ptx
+*.cubin
+
+# 大体积权重与 Profiler 原始二进制采集文件（保留 .csv 和文本汇总）
+*.bin
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 编辑器与系统临时文件
+.vscode/
+.DS_Store
+Thumbs.db
