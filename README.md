@@ -96,14 +96,15 @@ bash scripts/02_build_and_check.sh
 ```
 
 当前实测通过内容：
-- `build/compiler/bin/kw-opt` 编译通过，`check-kw` 通过基础 `lit` 回归测试。
+- `build/compiler/bin/kw-opt`（含 `kw` 图方言、`--kw-verify-graph`、`--kw-dispatch-gemm` 及内置 `--canonicalize`/`--cse`/`--symbol-dce`）编译通过，`check-kw` 6/6 `lit` + `FileCheck` 测试全部通过。
+- 两层 FP32 MLP 样例可通过 `./build/compiler/bin/kw-opt examples/02_mlp_2layer_fp32.mlir --kw-verify-graph --kw-dispatch-gemm` 完成校验与候选实现标注。
 - `build/runtime/libkernelweave_cuda_rt.so` 编译通过，`test_cuda_rt` 在 RTX 5060 上通过 `aligned_kn`、`aligned_nk_trans_b`、`odd_tail_nk_trans_b` 三组 FP32 `GEMM -> BiasAdd -> ReLU` 数值对拍（最大绝对误差 `<= 4.77e-7`）。
 
 ## 6. 开发进度与后续规划
 
 - [x] 立项实验：FP16 权重预打包同轮 A/B 基准与 `nsys` 真实 kernel 核对
 - [x] V1.1：双构建目录隔离、公共 `ABI.h` / `GemmDispatchPolicy.h`、空壳 `kw-opt` 与独立 CUDA Runtime GPU 单测
-- [ ] V1.2：第 1 层 `kw` 图方言（6 个结构化 Op）、图级合法性校验 Pass 与共享策略分发 Pass
+- [x] V1.2：第 1 层 `kw` 图方言（6 个结构化 Op）、图级合法性校验 Pass 与共享策略分发 Pass
 - [ ] V1.3：第 2 层 `kw_rt` 运行时方言、`TypeConverter`、显存生命周期插入与 LLVM Dialect 降级
 - [ ] V1.4：`kwc` AOT 编译驱动、`weights.bin/json` 打包与纯 C++ `kw-run` 独立加载执行闭环（FP32 单 Linear + 两层 MLP）
 - [ ] V2：FP16 显式精度语义、编译期权重预打包 Pass、Bias-ReLU 融合独立消融、`nsys`/`ncu` 性能归因与轻量 `torch.fx` 前端

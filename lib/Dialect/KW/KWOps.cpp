@@ -1,0 +1,197 @@
+#include "KernelWeave/Dialect/KW/KWOps.h"
+
+#include "mlir/IR/PatternMatch.h"
+#include "llvm/ADT/StringSwitch.h"
+
+// 展开由 mlir-tblgen 生成的 Op 类声明/定义；注意同一编译单元内只能包含一次
+#define GET_OP_CLASSES
+#include "KernelWeave/Dialect/KW/KWOps.cpp.inc"
+
+namespace mlir::kw {
+namespace {
+
+// 校验张量必须为全静态正维度（V1/V2 聚焦静态推理图，拒绝动态维度 '?'）。
+bool isStaticPositiveTensor(RankedTensorType type) {
+	if (!type || !type.hasStaticShape())
+		return false;
+	for (int64_t dim : type.getShape()) {
+		if (dim <= 0)
+			return false;
+	}
+	return true;
+}
+
+// 连续两次 2D 转置互逆：kw.transpose(kw.transpose(%x)) -> %x。
+// 注意绝不手动 erase 内层 transpose，交由贪心改写驱动按剩余 SSA 使用计数安全处理。
+struct CancelDoubleTransposePattern : public OpRewritePattern<TransposeOp> {
+	using OpRewritePattern<TransposeOp>::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(TransposeOp outer, PatternRewriter &rewriter) const override {
+		auto inner = outer.getInput().getDefiningOp<TransposeOp>();
+		if (!inner)
+			return failure();
+		if (inner.getInput().getType() != outer.getResult().getType())
+			return failure();
+		rewriter.replaceOp(outer, inner.getInput());
+		return success();
+	}
+};
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// WeightOp
+// ---------------------------------------------------------------------------
+
+bool WeightOp::canDiscardOnUseEmpty() {
+	// 模型内部权重若已无任何 kw.get_weight 引用，允许 --symbol-dce 自动清理。
+	return true;
+}
+
+LogicalResult WeightOp::verify() {
+	auto type = llvm::dyn_cast<RankedTensorType>(getValueType());
+	if (!isStaticPositiveTensor(type))
+		return emitOpError("weight type must have static positive dimensions");
+	if (type.getRank() != 1 && type.getRank() != 2)
+		return emitOpError("weight rank must be 1 or 2, got ") << type.getRank();
+
+	StringRef layout = getLayout();
+	if (layout != "NK" && layout != "KN" && layout != "1D")
+		return emitOpError("unsupported layout '") << layout << "', expected NK, KN, or 1D";
+	if (layout == "1D" && type.getRank() != 1)
+		return emitOpError("layout '1D' requires a 1D tensor");
+	if ((layout == "NK" || layout == "KN") && type.getRank() != 2)
+		return emitOpError("layout '") << layout << "' requires a 2D tensor";
+
+	StringRef transform = getTransform();
+	if (transform != "none" && transform != "transpose_2d")
+		return emitOpError("unsupported transform '") << transform
+			<< "', expected none or transpose_2d";
+	return success();
+}
+
+// ---------------------------------------------------------------------------
+// GetWeightOp
+// ---------------------------------------------------------------------------
+
+LogicalResult GetWeightOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+	// 向上查找最近的 SymbolTable（即顶层 module），确认目标符号存在且是 kw.weight。
+	Operation *sym = symbolTable.lookupNearestSymbolFrom(*this, getWeightAttr());
+	if (!sym)
+		return emitOpError("references undefined weight symbol ") << getWeightAttr();
+	auto weightOp = llvm::dyn_cast<WeightOp>(sym);
+	if (!weightOp)
+		return emitOpError("symbol ") << getWeightAttr() << " is not a kw.weight";
+    // 保证函数内取出的张量类型与模块顶层 kw.weight 声明的类型完全一致
+	if (weightOp.getValueType() != getResult().getType())
+		return emitOpError("result type ") << getResult().getType()
+			<< " does not match declared weight type " << weightOp.getValueType();
+	return success();
+}
+
+// ---------------------------------------------------------------------------
+// TransposeOp
+// ---------------------------------------------------------------------------
+
+LogicalResult TransposeOp::verify() {
+	auto inType = llvm::cast<RankedTensorType>(getInput().getType());
+	auto outType = llvm::cast<RankedTensorType>(getResult().getType());
+	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(outType))
+		return emitOpError("input and result must have static positive dimensions");
+	if (inType.getRank() != 2 || outType.getRank() != 2)
+		return emitOpError("only 2D transpose is supported");
+	if (inType.getElementType() != outType.getElementType())
+		return emitOpError("input and result element types must match");
+	if (inType.getDimSize(0) != outType.getDimSize(1) ||
+		inType.getDimSize(1) != outType.getDimSize(0))
+		return emitOpError("result shape must be transposed input shape");
+	return success();
+}
+
+void TransposeOp::getCanonicalizationPatterns(RewritePatternSet &results,
+	MLIRContext *context) {
+	results.add<CancelDoubleTransposePattern>(context);
+}
+
+// ---------------------------------------------------------------------------
+// MatMulOp
+// ---------------------------------------------------------------------------
+
+LogicalResult MatMulOp::verify() {
+	auto lhsType = llvm::cast<RankedTensorType>(getLhs().getType());
+	auto rhsType = llvm::cast<RankedTensorType>(getRhs().getType());
+	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
+
+	if (!isStaticPositiveTensor(lhsType) || !isStaticPositiveTensor(rhsType) ||
+		!isStaticPositiveTensor(resType))
+		return emitOpError("operands and result must have static positive dimensions");
+	if (lhsType.getRank() != 2 || rhsType.getRank() != 2 || resType.getRank() != 2)
+		return emitOpError("operands and result must be 2D tensors");
+	if (lhsType.getElementType() != rhsType.getElementType())
+		return emitOpError("lhs and rhs element types must match");
+	// 当前 CUDA GEMM 累加并写出 FP32，因此输出精度要求为 f32（V2 如需 f16 由显式 kw.cast 处理）。
+	if (!resType.getElementType().isF32())
+		return emitOpError("result element type must be f32");
+
+	const int64_t M = lhsType.getDimSize(0);
+	const int64_t K = lhsType.getDimSize(1);
+	const bool transB = getTransposeB();
+	const int64_t rhsK = transB ? rhsType.getDimSize(1) : rhsType.getDimSize(0);
+	const int64_t N = transB ? rhsType.getDimSize(0) : rhsType.getDimSize(1);
+
+	if (rhsK != K)
+		return emitOpError("contraction dimension mismatch: lhs K=") << K
+			<< ", rhs K=" << rhsK;
+	if (resType.getDimSize(0) != M || resType.getDimSize(1) != N)
+		return emitOpError("result shape mismatch: expected ") << M << "x" << N
+			<< ", got " << resType.getDimSize(0) << "x" << resType.getDimSize(1);
+
+	StringRef cand = getCandidate();
+	bool validCand = llvm::StringSwitch<bool>(cand)
+		.Cases("auto", "tiled", "wmma_64_aligned", "wmma_64_general",
+			"wmma_128_aligned", "wmma_128_general", true)
+		.Default(false);
+	if (!validCand)
+		return emitOpError("invalid candidate attribute '") << cand << "'";
+	return success();
+}
+
+// ---------------------------------------------------------------------------
+// BiasAddOp
+// ---------------------------------------------------------------------------
+
+LogicalResult BiasAddOp::verify() {
+	auto inType = llvm::cast<RankedTensorType>(getInput().getType());
+	auto biasType = llvm::cast<RankedTensorType>(getBias().getType());
+	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
+
+	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(biasType) ||
+		!isStaticPositiveTensor(resType))
+		return emitOpError("operands and result must have static positive dimensions");
+	if (inType.getRank() != 2 || biasType.getRank() != 1 || resType.getRank() != 2)
+		return emitOpError("expected 2D input, 1D bias, and 2D result");
+	if (inType != resType)
+		return emitOpError("result type must match input type");
+	if (biasType.getElementType() != inType.getElementType())
+		return emitOpError("bias element type must match input element type");
+	if (biasType.getDimSize(0) != inType.getDimSize(1))
+		return emitOpError("bias length ") << biasType.getDimSize(0)
+			<< " does not match input columns " << inType.getDimSize(1);
+	return success();
+}
+
+// ---------------------------------------------------------------------------
+// ReluOp
+// ---------------------------------------------------------------------------
+
+LogicalResult ReluOp::verify() {
+	auto inType = llvm::cast<RankedTensorType>(getInput().getType());
+	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
+	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(resType))
+		return emitOpError("input and result must have static positive dimensions");
+	if (inType != resType)
+		return emitOpError("result type must match input type");
+	return success();
+}
+
+} // namespace mlir::kw

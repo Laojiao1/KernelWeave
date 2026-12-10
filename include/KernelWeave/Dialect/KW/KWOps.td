@@ -1,0 +1,92 @@
+#ifndef KERNELWEAVE_DIALECT_KW_KWOPS_TD
+#define KERNELWEAVE_DIALECT_KW_KWOPS_TD
+
+include "KernelWeave/Dialect/KW/KWDialect.td"
+include "mlir/IR/CommonAttrConstraints.td"
+include "mlir/IR/CommonTypeConstraints.td"
+include "mlir/IR/SymbolInterfaces.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
+
+// 首批计算图张量约束：必须是有秩张量，且元素类型为 f32 或 f16（V2 无需改 ODS）。
+def KW_Tensor : RankedTensorOf<[F32, F16]>;
+
+// 1. 模块顶层外部权重声明（仅记录元信息与离线变换计划，真实字节保存在 weights.bin）。
+def KW_WeightOp : KW_Op<"weight", [
+	DeclareOpInterfaceMethods<Symbol, ["canDiscardOnUseEmpty"]>
+]> {
+	let summary = "Declare a symbolic read-only model weight tensor";
+	let arguments = (ins
+		SymbolNameAttr:$sym_name,
+		TypeAttrOf<KW_Tensor>:$value_type,
+		DefaultValuedStrAttr<StrAttr, "NK">:$layout,
+		DefaultValuedStrAttr<StrAttr, "">:$source,
+		DefaultValuedStrAttr<StrAttr, "none">:$transform
+	);
+	// 文本格式示例：kw.weight @w0 : tensor<128x64xf32> {layout = "NK", transform = "none"}
+	let assemblyFormat = "$sym_name `:` $value_type attr-dict";
+	let hasVerifier = 1;
+}
+
+// 2. 在函数体内按符号名取出对应权重张量，通过 SymbolUserOpInterface 校验符号存在且类型一致。
+def KW_GetWeightOp : KW_Op<"get_weight", [
+	Pure,
+	DeclareOpInterfaceMethods<SymbolUserOpInterface>
+]> {
+	let summary = "Materialize a value-semantics tensor from a declared kw.weight symbol";
+	let arguments = (ins FlatSymbolRefAttr:$weight);
+	let results = (outs KW_Tensor:$result);
+	// 文本格式示例：%w = kw.get_weight @w0 : tensor<128x64xf32>
+	let assemblyFormat = "$weight attr-dict `:` type($result)";
+}
+
+// 3. 2D 矩阵转置，开启 hasCanonicalizer 自动在 --canonicalize 中抵消连续两次转置。
+def KW_TransposeOp : KW_Op<"transpose", [Pure]> {
+	let summary = "2D matrix transpose";
+	let arguments = (ins KW_Tensor:$input);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+	let hasVerifier = 1;
+	// 启用规范化钩子，对应 KWOps.cpp 中的 TransposeOp::getCanonicalizationPatterns
+	let hasCanonicalizer = 1;
+}
+
+// 4. 2D 矩阵乘法：支持 transpose_b 与候选 kernel 标签，输入输出类型独立声明以兼容 FP16->FP32。
+def KW_MatMulOp : KW_Op<"matmul", [Pure]> {
+	let summary = "2D matrix multiplication with optional transposed RHS";
+	let arguments = (ins
+		KW_Tensor:$lhs,
+		KW_Tensor:$rhs,
+		// 默认不转置 RHS；在 .mlir 中写 {transpose_b = true} 可覆盖
+		DefaultValuedAttr<BoolAttr, "false">:$transpose_b,
+		// 默认 "auto"，由 DispatchGemmPass 填充具体候选 kernel 名称
+		DefaultValuedStrAttr<StrAttr, "auto">:$candidate
+	);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat =
+		"$lhs `,` $rhs attr-dict `:` `(` type($lhs) `,` type($rhs) `)` `->` type($result)";
+	let hasVerifier = 1;
+}
+
+// 5. 按列广播偏置加法：input[M, N] + bias[N] -> output[M, N]。
+def KW_BiasAddOp : KW_Op<"bias_add", [Pure]> {
+	let summary = "Add 1D column bias to a 2D tensor";
+	let arguments = (ins
+		KW_Tensor:$input,
+		KW_Tensor:$bias
+	);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat =
+		"$input `,` $bias attr-dict `:` `(` type($input) `,` type($bias) `)` `->` type($result)";
+	let hasVerifier = 1;
+}
+
+// 6. 逐元素 ReLU 激活。
+def KW_ReluOp : KW_Op<"relu", [Pure]> {
+	let summary = "Elementwise ReLU activation";
+	let arguments = (ins KW_Tensor:$input);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+	let hasVerifier = 1;
+}
+
+#endif // KERNELWEAVE_DIALECT_KW_KWOPS_TD
