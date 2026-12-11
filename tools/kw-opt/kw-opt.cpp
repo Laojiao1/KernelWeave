@@ -24,9 +24,12 @@ int main(int argc, char **argv) {
 	mlir::registerCSEPass();
 	mlir::registerSymbolDCEPass();
 
-	// 显式注册自定义 Pass，确保链接器从 libKWTransforms.a 提取对应 .o 文件。
+	// 显式注册自定义 Pass，确保链接器从 libKWTransforms.a 提取对应 .o 文件
 	mlir::kw::registerVerifyGraphPass();
 	mlir::kw::registerDispatchGemmPass();
+
+	mlir::kw::registerLowerKWToKWRTPass();
+	mlir::kw::registerLowerKWRTToLLVMPass();
 
 	return mlir::asMainReturnCode(
 		mlir::MlirOptMain(argc, argv, "KernelWeave MLIR optimizer driver\n", registry));

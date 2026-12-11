@@ -1,6 +1,6 @@
-# KernelWeave
+# KernelWeave —— 基于 MLIR 的端到端静态推理图 AOT 编译器
 
-基于 MLIR 18 C++ 构建的静态推理图 AOT 编译器，首轮以独立维护的自定义 CUDA 算子库作为后端验证目标。
+KernelWeave 是一个基于 MLIR 18 C++ 构建的 **端到端静态推理图 AOT 编译器**。
 
 ## 1. 项目简介
 
@@ -89,15 +89,15 @@ KernelWeave/
 - 编译器侧：CMake 3.28.6、GCC/G++ 9.4.0、Ninja、LLVM/MLIR 18.1.8（`/usr/lib/llvm-18`）、`lit` + `FileCheck`
 - 运行库侧：CUDA Toolkit 12.8（`nvcc -arch=sm_120`）、RTX 5060 Laptop GPU
 
-一键构建当前已完成的编译器骨架、跑 `lit` 测试、构建独立 CUDA Runtime 并在真卡执行纯 C++ 单测：
+一键构建当前已完成的编译器、跑 `lit` 测试、构建独立 CUDA Runtime、执行真卡纯 C++ 单测，并将样例的 `kw_rt` 与 LLVM IR 导出到本地 `ir_dumps/`：
 
 ```bash
 bash scripts/02_build_and_check.sh
 ```
 
 当前实测通过内容：
-- `build/compiler/bin/kw-opt`（含 `kw` 图方言、`--kw-verify-graph`、`--kw-dispatch-gemm` 及内置 `--canonicalize`/`--cse`/`--symbol-dce`）编译通过，`check-kw` 6/6 `lit` + `FileCheck` 测试全部通过。
-- 两层 FP32 MLP 样例可通过 `./build/compiler/bin/kw-opt examples/02_mlp_2layer_fp32.mlir --kw-verify-graph --kw-dispatch-gemm` 完成校验与候选实现标注。
+- `build/compiler/bin/kw-opt`（含 `kw` / `kw_rt` 双层方言、`--kw-verify-graph`、`--kw-dispatch-gemm`、`--kw-lower-to-rt`、`--kw-lower-to-llvm` 及内置 `--canonicalize`/`--cse`/`--symbol-dce`）编译通过，`check-kw` 9/9 `lit` + `FileCheck` 测试全部通过（含 `mlir-translate --mlir-to-llvmir` 翻译校验）。
+- 两层 FP32 MLP 样例（`examples/02_mlp_2layer_fp32.mlir`）已打通 `kw -> kw_rt -> LLVM Dialect -> LLVM IR` 全链路降级，生成包含 80 字节 `KwTensorDesc` 栈打包、中间显存逆序释放与统一 C ABI 入口 `@kw_model_forward` 的标准 LLVM IR。
 - `build/runtime/libkernelweave_cuda_rt.so` 编译通过，`test_cuda_rt` 在 RTX 5060 上通过 `aligned_kn`、`aligned_nk_trans_b`、`odd_tail_nk_trans_b` 三组 FP32 `GEMM -> BiasAdd -> ReLU` 数值对拍（最大绝对误差 `<= 4.77e-7`）。
 
 ## 6. 开发进度与后续规划
@@ -105,7 +105,7 @@ bash scripts/02_build_and_check.sh
 - [x] 立项实验：FP16 权重预打包同轮 A/B 基准与 `nsys` 真实 kernel 核对
 - [x] V1.1：双构建目录隔离、公共 `ABI.h` / `GemmDispatchPolicy.h`、空壳 `kw-opt` 与独立 CUDA Runtime GPU 单测
 - [x] V1.2：第 1 层 `kw` 图方言（6 个结构化 Op）、图级合法性校验 Pass 与共享策略分发 Pass
-- [ ] V1.3：第 2 层 `kw_rt` 运行时方言、`TypeConverter`、显存生命周期插入与 LLVM Dialect 降级
+- [x] V1.3：第 2 层 `kw_rt` 运行时方言、`TypeConverter`、显存生命周期插入与 LLVM Dialect 降级
 - [ ] V1.4：`kwc` AOT 编译驱动、`weights.bin/json` 打包与纯 C++ `kw-run` 独立加载执行闭环（FP32 单 Linear + 两层 MLP）
 - [ ] V2：FP16 显式精度语义、编译期权重预打包 Pass、Bias-ReLU 融合独立消融、`nsys`/`ncu` 性能归因与轻量 `torch.fx` 前端
 - [ ] V3+：增量扩展 `Softmax` 验证可扩展性、按需显存复用 Pass、ONNX 前端与量化方向探索

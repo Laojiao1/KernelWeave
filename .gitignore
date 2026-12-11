@@ -1,7 +1,7 @@
 # 构建产物与临时目录
 build/
 build_model/
-artifacts/
+ir_dumps/
 .tools/
 
 # 编译与链接二进制制品

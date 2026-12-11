@@ -1,0 +1,8 @@
+#ifndef KERNELWEAVE_DIALECT_KWRT_KWRTDIALECT_H
+#define KERNELWEAVE_DIALECT_KWRT_KWRTDIALECT_H
+
+#include "mlir/IR/Dialect.h"
+
+#include "KernelWeave/Dialect/KWRT/KWRTDialect.h.inc"
+
+#endif // KERNELWEAVE_DIALECT_KWRT_KWRTDIALECT_H

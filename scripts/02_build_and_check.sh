@@ -9,7 +9,7 @@ fi
 
 cd "$kw_root"
 
-echo "=== [1/4] Configure & Build MLIR Compiler (build/compiler) ==="
+echo "=== [1/5] Configure & Build MLIR Compiler (build/compiler) ==="
 cmake -S "$kw_root" -B "$kw_root/build/compiler" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=/usr/bin/gcc \
@@ -19,10 +19,10 @@ cmake -S "$kw_root" -B "$kw_root/build/compiler" -G Ninja \
     -DPython3_EXECUTABLE=/usr/bin/python3
 cmake --build "$kw_root/build/compiler" --parallel 2
 
-echo "=== [2/4] Run MLIR lit Tests (check-kw) ==="
+echo "=== [2/5] Run MLIR lit Tests (check-kw) ==="
 cmake --build "$kw_root/build/compiler" --target check-kw
 
-echo "=== [3/4] Configure & Build CUDA Runtime (build/runtime) ==="
+echo "=== [3/5] Configure & Build CUDA Runtime (build/runtime) ==="
 cmake -S "$kw_root/runtime" -B "$kw_root/build/runtime" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
@@ -30,5 +30,22 @@ cmake -S "$kw_root/runtime" -B "$kw_root/build/runtime" -G Ninja \
     -DCMAKE_MAKE_PROGRAM=/usr/bin/ninja
 cmake --build "$kw_root/build/runtime" --parallel 2
 
-echo "=== [4/4] Run Standalone GPU Runtime Unit Test ==="
+echo "=== [4/5] Run Standalone GPU Runtime Unit Test ==="
 "$kw_root/build/runtime/test_cuda_rt"
+
+echo "=== [5/5] Dump Example IRs to ir_dumps/ ==="
+mkdir -p "$kw_root/ir_dumps"
+for mlir_file in "$kw_root"/examples/*.mlir; do
+	[ -e "$mlir_file" ] || continue
+	base_name="$(basename "$mlir_file" .mlir)"
+	# 保存第 2 层 kw_rt IR，方便核对显存分配、算子分发与释放顺序
+	"$kw_root/build/compiler/bin/kw-opt" "$mlir_file" \
+		--kw-verify-graph --kw-dispatch-gemm --kw-lower-to-rt \
+		> "$kw_root/ir_dumps/${base_name}.kw_rt.mlir"
+	# 保存标准 LLVM IR，方便核对 80B KwTensorDesc 打包与 C ABI 导出入口
+	"$kw_root/build/compiler/bin/kw-opt" "$mlir_file" \
+		--kw-verify-graph --kw-dispatch-gemm --kw-lower-to-rt --kw-lower-to-llvm \
+		| mlir-translate --mlir-to-llvmir \
+		> "$kw_root/ir_dumps/${base_name}.ll"
+	echo "  [DUMP] ir_dumps/${base_name}.kw_rt.mlir, ir_dumps/${base_name}.ll"
+done
