@@ -33,7 +33,7 @@ struct KWRTTypeConverter : public TypeConverter {
 	}
 };
 
-// 辅助函数：从已经改写过签名的函数入口基本块中取出 %weights、%stream 和第 j 个输出缓冲。
+// 辅助函数：从已经改写过签名的函数入口基本块中取出 %weights、%stream 和第 j 个输出缓冲
 static Value getWeightsArg(Block *block) {
 	return block->getArgument(block->getNumArguments() - 2);
 }
@@ -66,6 +66,7 @@ struct WeightOpLowering : public OpConversionPattern<WeightOp> {
 
 // 2. 改写 func.func 签名为 DPS 形式：(%in..., %out..., %weights, %stream) -> i32。
 struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
+	// 改写需要用到统计信息，所以需要 funcInfoMap
 	FuncOpLowering(TypeConverter &tc, MLIRContext *ctx,
 		llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
 		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
@@ -78,7 +79,7 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 		SmallVector<Type> newInputs;
 		// 2.1 原输入张量逐个通过 TypeConverter 转为 !kw_rt.buffer
 		for (auto [idx, inTy] : llvm::enumerate(oldTy.getInputs())) {
-			Type converted = getTypeConverter()->convertType(inTy);
+			Type converted = getTypeConverter()->convertType(inTy); // 把 tensor 转成 !kw_rt.buffer<tensor<...>>
 			if (!converted)
 				return failure();
 			sigConv.addInputs(idx, converted);
@@ -113,11 +114,13 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 		return success();
 	}
 
+	// 在类内部留一个共享变量，供这个类自己的各个成员函数内部读写使用
 	llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
 };
 
 // 3. kw.get_weight @w1 -> kw_rt.get_weight %weights {name = "w1"}
 struct GetWeightOpLowering : public OpConversionPattern<GetWeightOp> {
+	// 方法内无需用到 funcInfoMap，所以这里只需要继承父类构造函数即可
 	using OpConversionPattern::OpConversionPattern;
 
 	LogicalResult matchAndRewrite(GetWeightOp op, OpAdaptor adaptor,
@@ -138,15 +141,22 @@ struct MatMulOpLowering : public OpConversionPattern<MatMulOp> {
 
 	LogicalResult matchAndRewrite(MatMulOp op, OpAdaptor adaptor,
 		ConversionPatternRewriter &rewriter) const override {
+		// 找到当前 kw.matmul 属于哪一个 func.func
 		auto funcOp = op->getParentOfType<func::FuncOp>();
+		// 通过 funcOp 指针，查出对应的 FuncLoweringInfo
 		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		// 类型转换：kw.matmul -> !kw_rt.buffer<...>
 		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		// 决定结果写到哪里：目标传递 or 分配缓存
 		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		// 取出 %stream
 		Value stream = getStreamArg(op->getBlock());
 
+		// 替换旧算子：新建一条 kw_rt.gemm
 		rewriter.create<kw_rt::GemmOp>(
-			op.getLoc(), adaptor.getLhs(), adaptor.getRhs(), dst, stream,
+			op.getLoc(), adaptor.getLhs(), adaptor.getRhs(), dst, stream, // adaptor 拿到的是已经转成 !kw_rt.buffer 的操作数
 			op.getTransposeBAttr(), op.getCandidateAttr());
+		// kw_rt.gemm 是把结果写进 dst 这块 buffer 里，不产生新的张量值，因此用 dst 替换 op
 		rewriter.replaceOp(op, dst);
 		return success();
 	}
@@ -209,18 +219,20 @@ struct ReturnOpLowering : public OpConversionPattern<func::ReturnOp> {
 		ConversionPatternRewriter &rewriter) const override {
 		auto funcOp = op->getParentOfType<func::FuncOp>();
 		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
-		Block *block = op->getBlock();
+		Block *block = op->getBlock(); // 拿到当前函数信息和所在的 Block
 
-		// 校验每个返回值都确实已经写入了对应的调用方输出缓冲 %out_j，避免漏拷贝导致静默错误。
-		for (auto [idx, val] : llvm::enumerate(adaptor.getOperands())) {
-			Value expectedOut = block->getArgument(info.numInputs + idx);
+		// 校验每个返回值都确实已经写入了对应的调用方输出缓冲 %out_j，避免漏拷贝导致静默错误
+		for (auto [idx, val] : llvm::enumerate(adaptor.getOperands())) { // 拿到原本要 return 的值
+			Value expectedOut = block->getArgument(info.numInputs + idx); // 算出输出缓存参数的 Block 参数列表中的位置
+			// 如果返回值不是期望的结果，报错
 			if (val != expectedOut) {
 				return op.emitOpError("V1 requires each returned tensor to be produced directly by a compute op");
 			}
 		}
 
-		Value zero = rewriter.create<arith::ConstantOp>(
-			op.getLoc(), rewriter.getI32IntegerAttr(0));
+		// 造出一个常量 0（类型为 i32，因为 FuncOpLowering 已经把函数返回值类型改成了 i32）
+		Value zero = rewriter.create<arith::ConstantOp>(op.getLoc(), rewriter.getI32IntegerAttr(0));
+		// 改写 func.return：把原来的 func.return %y... 替换成 func.return %c0_i32
 		rewriter.replaceOpWithNewOp<func::ReturnOp>(op, zero);
 		return success();
 	}
@@ -232,7 +244,10 @@ struct LowerKWToKWRTPass
 	: public PassWrapper<LowerKWToKWRTPass, OperationPass<ModuleOp>> {
 	MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerKWToKWRTPass)
 
-	StringRef getArgument() const final { return "kw-lower-to-rt"; }
+	StringRef getArgument() const final { 
+		return "kw-lower-to-rt"; 
+	}
+
 	StringRef getDescription() const final {
 		return "Lower kw graph dialect to kw_rt runtime dialect with explicit device buffers";
 	}
@@ -242,41 +257,46 @@ struct LowerKWToKWRTPass
 	}
 
 	void runOnOperation() override {
-		ModuleOp module = getOperation();
-		MLIRContext *ctx = &getContext();
+		ModuleOp module = getOperation(); // 当前 Pass 正在处理的顶层 ModuleOp
+		MLIRContext *ctx = &getContext(); // 当前上下文
 
-		// 阶段 A（只读预分析）：收集每个函数的输入输出个数，以及直连 return 的终结计算 Op。
+		// 1. 只读预分析：记录每个函数的输入输出个数，以及直连 return 的终结计算 Op
 		llvm::DenseMap<Operation *, FuncLoweringInfo> funcInfoMap;
 		for (func::FuncOp funcOp : module.getOps<func::FuncOp>()) {
-			if (funcOp.getBody().getBlocks().size() != 1)
+			if (funcOp.getBody().getBlocks().size() != 1) // 只处理单 Block，复杂的先跳过
 				continue;
+			// 记录改写前的输入和输出个数
 			FuncLoweringInfo info;
 			info.numInputs = funcOp.getNumArguments();
 			info.numOutputs = funcOp.getNumResults();
 
-			Block &entry = funcOp.getBody().front();
-			if (auto retOp = llvm::dyn_cast<func::ReturnOp>(entry.getTerminator())) {
+			Block &entry = funcOp.getBody().front(); // 拿到函数体入口块的结束符 entry.getTerminator()
+			if (auto retOp = llvm::dyn_cast<func::ReturnOp>(entry.getTerminator())) { // 判断是否为 func.return，不是就转换
+				// 遍历每个要返回的值及其下标 idx
 				for (auto [idx, operand] : llvm::enumerate(retOp.getOperands())) {
+					// 找这个值是由哪个算子算出来的
 					Operation *defOp = operand.getDefiningOp();
-					if (defOp && defOp->hasOneUse() &&
-						llvm::isa<MatMulOp, BiasAddOp, ReluOp>(defOp)) {
-						info.directOutputSlot[defOp] = idx;
+					// 只有当算子存在，结果只被 return 用了一次，且属于以下三个算子时候：
+					if (defOp && defOp->hasOneUse() && llvm::isa<MatMulOp, BiasAddOp, ReluOp>(defOp)) {
+						info.directOutputSlot[defOp] = idx; // 将结果直接写进第 idx 个输出缓冲 %out_idx，不造中间 buffer
 					}
 				}
 			}
+			// 用 std::move 把算好的单个函数信息搬进总表，有就覆盖，无就新增
 			funcInfoMap[funcOp.getOperation()] = std::move(info);
 		}
 
-		// 阶段 B（DialectConversion 全量降级）：把 kw 方言与函数签名彻底转换为 kw_rt。
+		// 2. ialectConversion 全量降级：把 kw 方言与函数签名彻底转换为 kw_rt
 		KWRTTypeConverter typeConverter;
-		ConversionTarget target(*ctx);
-		target.addIllegalDialect<KWDialect>();
-		target.addLegalDialect<kw_rt::KWRTDialect, arith::ArithDialect>();
-		target.addLegalOp<ModuleOp>();
+		ConversionTarget target(*ctx); // 转换目标规则表，用来判断某条算子现在能不能留在 IR 中
+		target.addIllegalDialect<KWDialect>(); // kw 方言里的算子全部非法，必须全部改掉
+		target.addLegalDialect<kw_rt::KWRTDialect, arith::ArithDialect>(); // kw_rt 和 arith 方言的算子合法
+		target.addLegalOp<ModuleOp>(); // 最外层的 module 节点合法
 
-		// func.func 只有完成 DPS 签名改写后才算合法。
+		// func.func 只有完成 DPS 签名改写后才算合法
 		target.addDynamicallyLegalOp<func::FuncOp>([](func::FuncOp op) {
 			FunctionType fnTy = op.getFunctionType();
+			// 返回值必须是单个 i32 且最后两个输入参数类型必须分别是 !kw_rt.weight_table 和 !kw_rt.stream 才算合法
 			if (fnTy.getNumResults() != 1 || !fnTy.getResult(0).isInteger(32))
 				return false;
 			if (fnTy.getNumInputs() < 2)
@@ -286,34 +306,37 @@ struct LowerKWToKWRTPass
 		});
 		// func.return 只有返回单个 i32 状态码时才算合法。
 		target.addDynamicallyLegalOp<func::ReturnOp>([](func::ReturnOp op) {
+			// 操作数必须只有 1 个且类型是 i32
 			return op.getNumOperands() == 1 && op.getOperand(0).getType().isInteger(32);
 		});
 
-		RewritePatternSet patterns(ctx);
+		// 注册 Pattern 并启动转换
+		RewritePatternSet patterns(ctx); // 收集所有改写规则的容器
 		patterns.add<WeightOpLowering, GetWeightOpLowering>(typeConverter, ctx);
 		patterns.add<FuncOpLowering>(typeConverter, ctx, funcInfoMap);
-		patterns.add<MatMulOpLowering, BiasAddOpLowering, ReluOpLowering, ReturnOpLowering>(
-			typeConverter, ctx, funcInfoMap);
+		patterns.add<MatMulOpLowering, BiasAddOpLowering, ReluOpLowering, ReturnOpLowering>(typeConverter, ctx, funcInfoMap);
 
+		// 如果在转换的过程中遇到不合法的算子没被改掉、或者某个 Pattern 返回 failure()
 		if (failed(applyFullConversion(module, target, std::move(patterns)))) {
-			signalPassFailure();
+			signalPassFailure(); // 调 signalPassFailure() 标记这个 Pass 失败并提前返回
 			return;
 		}
 
-		// 阶段 C（生命周期闭合）：转换成功后，为每个 kw_rt.alloc 在 return 前逆序插入 kw_rt.dealloc。
-		for (func::FuncOp funcOp : module.getOps<func::FuncOp>()) {
-			Block &entry = funcOp.getBody().front();
-			Operation *terminator = entry.getTerminator();
-			Value streamArg = getStreamArg(&entry);
+		// 3. 生命周期结束：转换成功后，为每个 kw_rt.alloc 在 return 前逆序插入 kw_rt.dealloc
+		for (func::FuncOp funcOp : module.getOps<func::FuncOp>()) { 
+			Block &entry = funcOp.getBody().front(); // 转换成功后，遍历每个函数的入口块 entry
+			Operation *terminator = entry.getTerminator(); // 拿到结束算子（func.return）
+			Value streamArg = getStreamArg(&entry); // streamArg
 
 			SmallVector<kw_rt::AllocOp> allocs;
-			for (Operation &op : entry.getOperations()) {
+			for (Operation &op : entry.getOperations()) { // 遍历块内的所有算子
 				if (auto allocOp = llvm::dyn_cast<kw_rt::AllocOp>(&op))
-					allocs.push_back(allocOp);
+					allocs.push_back(allocOp); // 把所有 AllocOp 算子收集到 allocs 中
 			}
 
-			OpBuilder builder(terminator);
-			for (auto it = allocs.rbegin(); it != allocs.rend(); ++it) {
+			OpBuilder builder(terminator); // 把构建器的插入点定在 terminator（func.return）之前
+			for (auto it = allocs.rbegin(); it != allocs.rend(); ++it) { // 反向迭代器：从后往前遍历 allocs
+				// 按“后申请先释放”的顺序把中间缓冲释放掉
 				builder.create<kw_rt::DeallocOp>(it->getLoc(), it->getResult(), streamArg);
 			}
 		}

@@ -1,0 +1,20 @@
+module {
+	kw.weight @w1 : tensor<259x131xf32> {layout = "NK", source = "w1", transform = "none"}
+	kw.weight @b1 : tensor<259xf32> {layout = "1D", source = "b1", transform = "none"}
+	kw.weight @w2 : tensor<67x259xf32> {layout = "NK", source = "w2", transform = "none"}
+	kw.weight @b2 : tensor<67xf32> {layout = "1D", source = "b2", transform = "none"}
+
+	func.func @forward(%x: tensor<37x131xf32>) -> tensor<37x67xf32> {
+		%w1 = kw.get_weight @w1 : tensor<259x131xf32>
+		%b1 = kw.get_weight @b1 : tensor<259xf32>
+		%h1 = kw.matmul %x, %w1 {transpose_b = true} : (tensor<37x131xf32>, tensor<259x131xf32>) -> tensor<37x259xf32>
+		%h2 = kw.bias_add %h1, %b1 : (tensor<37x259xf32>, tensor<259xf32>) -> tensor<37x259xf32>
+		%h3 = kw.relu %h2 : tensor<37x259xf32> -> tensor<37x259xf32>
+
+		%w2 = kw.get_weight @w2 : tensor<67x259xf32>
+		%b2 = kw.get_weight @b2 : tensor<67xf32>
+		%y1 = kw.matmul %h3, %w2 {transpose_b = true} : (tensor<37x259xf32>, tensor<67x259xf32>) -> tensor<37x67xf32>
+		%y2 = kw.bias_add %y1, %b2 : (tensor<37x67xf32>, tensor<67xf32>) -> tensor<37x67xf32>
+		return %y2 : tensor<37x67xf32>
+	}
+}
