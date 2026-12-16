@@ -35,6 +35,7 @@ echo "=== [4/6] Run Standalone GPU Runtime Unit Test ==="
 
 echo "=== [5/6] Run V1 End-to-End AOT GPU Verification (kwc -> model.so -> kw-run) ==="
 "$kw_root/build/runtime/test_v1_e2e"
+"$kw_root/build/runtime/test_v2_fp16_e2e"
 
 echo "=== [6/6] Dump Example IRs to ir_dumps/ ==="
 mkdir -p "$kw_root/ir_dumps"

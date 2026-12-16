@@ -11,6 +11,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/StringSwitch.h"
+#include <cassert>
 
 namespace mlir::kw {
 namespace {
@@ -86,6 +87,7 @@ static Value emitTensorDescOnStack(OpBuilder &builder, Location loc, Value devPt
 
 	// 字段 1: int32_t rank，偏移 8..11
 	const int64_t rank = tensorTy.getRank(); // getRank() 拿到张量维度
+	assert(rank >= 1 && rank <= 4 && "KwTensorDesc only supports rank 1..4");
 	Value fRank = builder.create<LLVM::GEPOp>(loc, ptrTy, descTy, descPtr, ArrayRef<LLVM::GEPArg>{0, 1});
 	Value vRank = builder.create<LLVM::ConstantOp>(loc, i32Ty, rank);
 	builder.create<LLVM::StoreOp>(loc, vRank, fRank);
@@ -442,6 +444,38 @@ struct RTReluLowering : public OpConversionPattern<kw_rt::ReluOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
+// 10. kw_rt.cast -> 栈打包 2 个 KwTensorDesc + llvm.call @kw_rt_cast
+struct RTCastLowering : public OpConversionPattern<kw_rt::CastOp> {
+	RTCastLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::CastOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		Location loc = op.getLoc();
+		ModuleOp module = op->getParentOfType<ModuleOp>();
+		auto ptrTy = LLVM::LLVMPointerType::get(getContext());
+		auto i32Ty = rewriter.getI32Type();
+
+		auto inTy = llvm::cast<kw_rt::BufferType>(op.getInput().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+
+		Value descIn = emitTensorDescOnStack(rewriter, loc, adaptor.getInput(), inTy);
+		Value descDst = emitTensorDescOnStack(rewriter, loc, adaptor.getDst(), dstTy);
+
+		LLVM::LLVMFuncOp callee = getOrDeclareExternFunc(
+			module, rewriter, loc, "kw_rt_cast", i32Ty, {ptrTy, ptrTy, ptrTy});
+		auto call = rewriter.create<LLVM::CallOp>(
+			loc, callee, ValueRange{descIn, descDst, adaptor.getStream()});
+		accumulateStatus(rewriter, loc, statusSlots, op, call.getResult());
+
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
 // 生成 model.so 对外唯一导出的 C 入口：
 //   int32_t kw_model_forward(const KwTensorDesc* inputs, int32_t num_inputs,
 //                            const KwTensorDesc* outputs, int32_t num_outputs,
@@ -551,7 +585,7 @@ struct LowerKWRTToLLVMPass
 		patterns.add<ArithConstantLowering>(typeConverter, ctx); // arith.constant -> LLVM::ConstantOp
 		patterns.add<ReturnToLLVMLowering, 
 			RTGetWeightLowering, RTAllocLowering,RTDeallocLowering, 
-			RTGemmLowering, RTBiasAddLowering, RTReluLowering
+			RTGemmLowering, RTBiasAddLowering, RTReluLowering, RTCastLowering
 			>(typeConverter, ctx, statusSlots);
 
 		// 跑全量转换 applyFullConversion，失败就标记 Pass 失败并提前返回

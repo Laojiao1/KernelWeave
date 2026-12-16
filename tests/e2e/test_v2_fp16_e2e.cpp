@@ -1,0 +1,234 @@
+#include <cuda_fp16.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::vector<float> makeRandomF32(size_t n, uint32_t seed) {
+	std::mt19937 rng(seed);
+	std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+	std::vector<float> out(n);
+	for (size_t i = 0; i < n; ++i)
+		out[i] = dist(rng);
+	return out;
+}
+
+std::vector<half> toHalfVec(const std::vector<float>& src) {
+	std::vector<half> out(src.size());
+	for (size_t i = 0; i < src.size(); ++i)
+		out[i] = __float2half(src[i]);
+	return out;
+}
+
+template <typename T>
+void writeBin(const fs::path& path, const std::vector<T>& data) {
+	std::ofstream ofs(path, std::ios::binary);
+	if (!ofs)
+		throw std::runtime_error("Failed to write: " + path.string());
+	ofs.write(reinterpret_cast<const char*>(data.data()),
+		static_cast<std::streamsize>(data.size() * sizeof(T)));
+}
+
+template <typename T>
+std::vector<T> readBin(const fs::path& path, size_t expected_elems) {
+	std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+	if (!ifs)
+		throw std::runtime_error("Failed to read: " + path.string());
+	std::streamsize bytes = ifs.tellg();
+	if (static_cast<size_t>(bytes) != expected_elems * sizeof(T))
+		throw std::runtime_error("Size mismatch: " + path.string());
+	ifs.seekg(0, std::ios::beg);
+	std::vector<T> out(expected_elems);
+	ifs.read(reinterpret_cast<char*>(out.data()), bytes);
+	return out;
+}
+
+void runShellOrThrow(const std::string& cmd) {
+	int rc = std::system(cmd.c_str());
+	if (rc != 0)
+		throw std::runtime_error("Subprocess failed (rc=" + std::to_string(rc) + "): " + cmd);
+}
+
+// 严格对齐 KernelWeave V2 精度语义的独立 CPU 参考：
+// FP16 X * FP16 W[N,K]^T -> FP32 累加 -> FP32 BiasAdd -> 可选 ReLU。
+std::vector<float> cpuLinearFp16Ref(const std::vector<half>& x,
+	const std::vector<half>& w_nk,
+	const std::vector<float>& bias,
+	int M, int N, int K, bool apply_relu) {
+	std::vector<float> y(static_cast<size_t>(M) * N);
+	for (int m = 0; m < M; ++m) {
+		for (int n = 0; n < N; ++n) {
+			double acc = 0.0;
+			for (int k = 0; k < K; ++k) {
+				acc += static_cast<double>(__half2float(x[static_cast<size_t>(m) * K + k])) *
+					static_cast<double>(__half2float(w_nk[static_cast<size_t>(n) * K + k]));
+			}
+			float val = static_cast<float>(acc) + bias[n];
+			if (apply_relu)
+				val = val > 0.0f ? val : 0.0f;
+			y[static_cast<size_t>(m) * N + n] = val;
+		}
+	}
+	return y;
+}
+
+void verifyF32(const std::string& label, const std::vector<float>& gpu_out,
+	const std::vector<float>& ref_out, float tol) {
+	float max_abs = 0.0f;
+	size_t worst_idx = 0;
+	for (size_t i = 0; i < ref_out.size(); ++i) {
+		if (!std::isfinite(gpu_out[i]) || !std::isfinite(ref_out[i])) {
+			std::fprintf(stderr, "[FAIL] %-30s non-finite at idx=%zu (gpu=%f, ref=%f)\n",
+				label.c_str(), i, gpu_out[i], ref_out[i]);
+			throw std::runtime_error("Non-finite output in " + label);
+		}
+		float diff = std::fabs(gpu_out[i] - ref_out[i]);
+		if (diff > max_abs) {
+			max_abs = diff;
+			worst_idx = i;
+		}
+	}
+	if (max_abs > tol) {
+		std::fprintf(stderr, "[FAIL] %-30s max_abs_err=%.3e (idx=%zu, gpu=%.6f, ref=%.6f, tol=%.1e)\n",
+			label.c_str(), max_abs, worst_idx, gpu_out[worst_idx], ref_out[worst_idx], tol);
+		throw std::runtime_error("Numerical mismatch in " + label);
+	}
+	std::printf("[PASS] %-30s max_abs_err=%.3e (tol=%.1e, elems=%zu)\n",
+		label.c_str(), max_abs, tol, ref_out.size());
+}
+
+void runFp16MlpPairCase(const fs::path& kw_root) {
+	const int M = 128, K = 128, H = 256, N = 64;
+	fs::path base_dir = kw_root / "build" / "e2e" / "v2_1_fp16_mlp";
+	fs::path raw_dir = base_dir / "raw_fp16";
+	fs::create_directories(raw_dir);
+
+	// 统一生成一份原始数据，供 NK 与 KN 两套模型共用（确保权重完全同源）。
+	auto x = toHalfVec(makeRandomF32(M * K, 501));
+	auto w1 = toHalfVec(makeRandomF32(H * K, 502));
+	auto b1 = makeRandomF32(H, 503);
+	auto w2 = toHalfVec(makeRandomF32(N * H, 504));
+	auto b2 = makeRandomF32(N, 505);
+
+	writeBin(raw_dir / "x.bin", x);
+	writeBin(raw_dir / "w1.bin", w1);
+	writeBin(raw_dir / "b1.bin", b1);
+	writeBin(raw_dir / "w2.bin", w2);
+	writeBin(raw_dir / "b2.bin", b2);
+
+	// 严格复现层间显式 kw.cast (FP32 -> FP16) 舍入点。
+	auto h3_f32 = cpuLinearFp16Ref(x, w1, b1, M, H, K, /*apply_relu=*/true);
+	auto h3_f16 = toHalfVec(h3_f32);
+	auto ref_y = cpuLinearFp16Ref(h3_f16, w2, b2, M, N, H, /*apply_relu=*/false);
+
+	auto compile_and_run = [&](const std::string& model_name) -> std::vector<float> {
+		fs::path pkg_dir = base_dir / (model_name + "_pkg");
+		fs::path out_bin = base_dir / (model_name + "_out.bin");
+		std::string compile_cmd =
+			"python3 \"" + (kw_root / "tools" / "kwc.py").string() + "\" "
+			"\"" + (kw_root / "examples" / (model_name + ".mlir")).string() + "\" "
+			"--weights-dir \"" + raw_dir.string() + "\" "
+			"--out-dir \"" + pkg_dir.string() + "\"";
+		runShellOrThrow(compile_cmd);
+
+		std::string run_cmd =
+			"\"" + (kw_root / "build" / "runtime" / "kw-run").string() + "\" "
+			"--model-dir \"" + pkg_dir.string() + "\" "
+			"--input \"" + (raw_dir / "x.bin").string() + "\" "
+			"--output \"" + out_bin.string() + "\" "
+			"--warmup 10 --iters 50";
+		runShellOrThrow(run_cmd);
+		return readBin<float>(out_bin, static_cast<size_t>(M) * N);
+	};
+
+	auto gpu_nk = compile_and_run("04_mlp_2layer_fp16_nk");
+	auto gpu_kn = compile_and_run("05_mlp_2layer_fp16_kn");
+
+	verifyF32("04_mlp_2layer_fp16_nk vs ref", gpu_nk, ref_y, 2e-3f);
+	verifyF32("05_mlp_2layer_fp16_kn vs ref", gpu_kn, ref_y, 2e-3f);
+	verifyF32("fp16_kn vs fp16_nk cross", gpu_kn, gpu_nk, 2e-3f);
+}
+
+void runCastTerminalCases(const fs::path& kw_root) {
+	const int M = 16, N = 32;
+	fs::path base_dir = kw_root / "build" / "e2e" / "v2_1_cast_terminal";
+	fs::create_directories(base_dir);
+
+	auto x = makeRandomF32(M * N, 601);
+	fs::path x_path = base_dir / "x.bin";
+	writeBin(x_path, x);
+
+	// 1. 测试 f32 -> f16 -> return（Cast 直写输出缓冲）
+	fs::path mlir_f16 = base_dir / "cast_f32_to_f16.mlir";
+	{
+		std::ofstream ofs(mlir_f16);
+		ofs << "module {\n"
+			   "\tfunc.func @forward(%x: tensor<16x32xf32>) -> tensor<16x32xf16> {\n"
+			   "\t\t%y = kw.cast %x : tensor<16x32xf32> -> tensor<16x32xf16>\n"
+			   "\t\treturn %y : tensor<16x32xf16>\n"
+			   "\t}\n"
+			   "}\n";
+	}
+	fs::path pkg_f16 = base_dir / "pkg_f16";
+	fs::path out_f16 = base_dir / "out_f16.bin";
+	runShellOrThrow("python3 \"" + (kw_root / "tools" / "kwc.py").string() + "\" \"" +
+		mlir_f16.string() + "\" --out-dir \"" + pkg_f16.string() + "\"");
+	runShellOrThrow("\"" + (kw_root / "build" / "runtime" / "kw-run").string() + "\" --model-dir \"" +
+		pkg_f16.string() + "\" --input \"" + x_path.string() + "\" --output \"" +
+		out_f16.string() + "\" --warmup 2 --iters 5");
+	auto gpu_f16 = readBin<half>(out_f16, M * N);
+	auto ref_f16 = toHalfVec(x);
+	for (size_t i = 0; i < ref_f16.size(); ++i) {
+		if (__half2float(gpu_f16[i]) != __half2float(ref_f16[i]))
+			throw std::runtime_error("cast_f32_to_f16 mismatch at idx " + std::to_string(i));
+	}
+	std::printf("[PASS] %-30s exact match (elems=%d)\n", "cast_f32_to_f16_return", M * N);
+
+	// 2. 测试 f32 -> f32 -> return（恒等 Cast 消除后由 ReturnOpLowering 自动补 D2D 拷贝）
+	fs::path mlir_id = base_dir / "cast_identity.mlir";
+	{
+		std::ofstream ofs(mlir_id);
+		ofs << "module {\n"
+			   "\tfunc.func @forward(%x: tensor<16x32xf32>) -> tensor<16x32xf32> {\n"
+			   "\t\t%y = kw.cast %x : tensor<16x32xf32> -> tensor<16x32xf32>\n"
+			   "\t\treturn %y : tensor<16x32xf32>\n"
+			   "\t}\n"
+			   "}\n";
+	}
+	fs::path pkg_id = base_dir / "pkg_id";
+	fs::path out_id = base_dir / "out_id.bin";
+	runShellOrThrow("python3 \"" + (kw_root / "tools" / "kwc.py").string() + "\" \"" +
+		mlir_id.string() + "\" --out-dir \"" + pkg_id.string() + "\"");
+	runShellOrThrow("\"" + (kw_root / "build" / "runtime" / "kw-run").string() + "\" --model-dir \"" +
+		pkg_id.string() + "\" --input \"" + x_path.string() + "\" --output \"" +
+		out_id.string() + "\" --warmup 2 --iters 5");
+	auto gpu_id = readBin<float>(out_id, M * N);
+	verifyF32("cast_identity_f32_return", gpu_id, x, 0.0f);
+}
+
+}  // namespace
+
+int main() {
+	try {
+		fs::path kw_root(KW_ROOT_DIR);
+		runFp16MlpPairCase(kw_root);
+		runCastTerminalCases(kw_root);
+		std::printf("All KernelWeave V2.1 FP16 E2E GPU AOT tests passed!\n");
+		return 0;
+	} catch (const std::exception& ex) {
+		std::cerr << "[test_v2_fp16_e2e] FATAL: " << ex.what() << "\n";
+		return 1;
+	}
+}

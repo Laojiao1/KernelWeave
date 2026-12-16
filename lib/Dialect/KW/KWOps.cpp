@@ -37,6 +37,19 @@ struct CancelDoubleTransposePattern : public OpRewritePattern<TransposeOp> {
 	}
 };
 
+// 同类型恒等转换无精度损失，直接消除：f32->f32 或 f16->f16 -> %x
+// 严禁折叠 f32->f16->f32，因为第一次缩窄已经产生真实 FP16 舍入语义
+struct CancelIdentityCastPattern : public OpRewritePattern<CastOp> {
+	using OpRewritePattern<CastOp>::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(CastOp op, PatternRewriter &rewriter) const override {
+		if (op.getInput().getType() != op.getResult().getType())
+			return failure();
+		rewriter.replaceOp(op, op.getInput());
+		return success();
+	}
+};
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -189,9 +202,34 @@ LogicalResult ReluOp::verify() {
 	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
 	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(resType))
 		return emitOpError("input and result must have static positive dimensions");
+	if(inType.getRank() < 1 || inType.getRank() > 4) {
+		return emitOpError("rank must be between 1 and 4 to match KwTensorDesc ABI, got ") << inType.getRank();
+	}
 	if (inType != resType)
 		return emitOpError("result type must match input type");
 	return success();
+}
+
+// ---------------------------------------------------------------------------
+// CastOp
+// ---------------------------------------------------------------------------
+LogicalResult CastOp::verify() {
+	auto inType = llvm::cast<RankedTensorType>(getInput().getType());
+	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
+	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(resType))
+		return emitOpError("input and result must have static positive dimensions");
+	// 与 ABI.h 中 KwTensorDesc.sizes[4]/strides[4] 严格对齐，提前拦住 0D 或 >=5D 张量
+	if (inType.getRank() < 1 || inType.getRank() > 4)
+		return emitOpError("rank must be between 1 and 4 to match KwTensorDesc ABI, got ")
+			<< inType.getRank();
+	if (inType.getShape() != resType.getShape())
+		return emitOpError("result shape must match input shape");
+	return success();
+}
+
+void CastOp::getCanonicalizationPatterns(RewritePatternSet &results,
+	MLIRContext *context) {
+	results.add<CancelIdentityCastPattern>(context);
 }
 
 } // namespace mlir::kw

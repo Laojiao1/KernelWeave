@@ -59,11 +59,11 @@ KernelWeave/
 │   ├── Transforms/                  # 图校验、分发、预打包、融合与降级 Pass
 │   └── Runtime/                     # libkernelweave_cuda_rt.so 与裸指针 CUDA kernels
 ├── tools/                           # kw-opt、kwc.py 离线编译驱动、纯 C++ kw-run 执行器
-├── examples/                        # 静态计算图样例（单 Linear、常规与奇数尾块两层 MLP）
+├── examples/                        # 静态计算图样例（FP32/FP16 Linear 与两层 MLP）
 ├── test/                            # MLIR lit + FileCheck 回归测试
 ├── tests/
 │   ├── runtime/                     # 独立纯 C++ GPU 运行库单测（test_cuda_rt）
-│   └── e2e/                         # 端到端 AOT GPU 闭环对拍测试（test_v1_e2e）
+│   └── e2e/                         # 端到端 AOT GPU 闭环对拍测试（test_v1_e2e / test_v2_fp16_e2e）
 ├── scripts/                         # 环境隔离与一键构建验收脚本
 └── experiments/                     # 立项预打包 A/B 实验与实测原始数据
 ```
@@ -92,7 +92,7 @@ KernelWeave/
 - 编译器侧：CMake 3.28.6、GCC/G++ 9.4.0、Ninja、LLVM/MLIR 18.1.8（`/usr/lib/llvm-18`）、`lit` + `FileCheck`
 - 运行库侧：CUDA Toolkit 12.8（`nvcc -arch=sm_120`）、RTX 5060 Laptop GPU
 
-一键执行全链路构建与 6 步自动化回归（MLIR 编译器构建 → 9/9 `lit` 测试 → CUDA 运行库与 `kw-run` 构建 → 运行库单测 → 3 组端到端 AOT 真卡对拍 → 三层 IR 导出到本地 `ir_dumps/`）：
+一键执行全链路构建与 6 步自动化回归（MLIR 编译器构建 → 12/12 `lit` 测试 → CUDA 运行库与 `kw-run` 构建 → 11 组运行库单测 → FP32 & FP16 端到端 AOT 真卡对拍 → 三层 IR 导出到本地 `ir_dumps/`）：
 
 ```bash
 bash scripts/02_build_and_check.sh
@@ -102,22 +102,24 @@ bash scripts/02_build_and_check.sh
 
 ```bash
 # 离线编译静态图与权重，产出 model.so + weights.bin + weights.json
-python3 tools/kwc.py examples/02_mlp_2layer_fp32.mlir --init-seed 42 --out-dir build/demo_mlp
+python3 tools/kwc.py examples/05_mlp_2layer_fp16_kn.mlir --init-seed 42 --out-dir build/demo_mlp_fp16
 
 # 零 Python / 零 MLIR 的纯 C++ 进程动态加载 model.so 并在 GPU 上执行与计时
-./build/runtime/kw-run --model-dir build/demo_mlp --warmup 10 --iters 50
+./build/runtime/kw-run --model-dir build/demo_mlp_fp16 --warmup 10 --iters 50
 ```
 
-当前 V1 实测通过内容（RTX 5060 `sm_120`）：
-- `build/compiler/bin/kw-opt`（`kw` / `kw_rt` 双层方言 + `--kw-verify-graph`、`--kw-dispatch-gemm`、`--kw-lower-to-rt`、`--kw-lower-to-llvm` + 内置 `--canonicalize`/`--cse`/`--symbol-dce`）编译通过，`check-kw` 9/9 `lit` + `FileCheck` 测试全部通过。
-- `build/runtime/libkernelweave_cuda_rt.so` 编译通过，`test_cuda_rt` 3/3 组 FP32 GPU 算子单测通过（最大绝对误差 `<= 4.77e-7`）。
-- `test_v1_e2e` 端到端 AOT 闭环验证全部通过（每组均经 `kwc.py` 编译产出 `model.so` + 256B 对齐 `weights.bin/json`，再拉起全新纯 C++ `kw-run` 进程在真卡运行，并与独立 CPU `double` 参考逐元素对拍）：
+当前实测通过内容（RTX 5060 `sm_120`，截至 V2.1）：
+- `build/compiler/bin/kw-opt`（`kw` / `kw_rt` 双层方言，含显式 `kw.cast`/`kw_rt.cast`、1D～4D ABI 校验、恒等返回异步 D2D 拷贝与共享策略分发）编译通过，`check-kw` 12/12 `lit` + `FileCheck` 测试全部通过。
+- `build/runtime/libkernelweave_cuda_rt.so` 编译通过，`test_cuda_rt` 11/11 组独立 GPU 单测通过（覆盖 FP32 tiled、FP16 tiled、WMMA 64/128-tile aligned & general、输入未 16B 对齐回退 `tiled`、输出未 32B 对齐降级 `general` 与 `cast`）。
+- 端到端 AOT 闭环验证全部通过（`test_v1_e2e` 3/3 + `test_v2_fp16_e2e` 5/5；每组均经 `kwc.py` 编译产出 `model.so` + 256B 对齐 `weights.bin/json`，再拉起全新纯 C++ `kw-run` 进程在真卡运行，并与独立 CPU `double` 参考逐元素对拍）：
 
-| 用例 | 模型结构与尺寸 | `weights.bin` | 最大绝对误差（vs CPU `double`） | 稳态 GPU 耗时（`warmup=5, iters=20`） |
+| 用例 | 模型结构、精度与分发 | `weights.bin` | 最大绝对误差（vs CPU `double`） | 稳态 GPU 耗时 |
 | --- | --- | ---: | ---: | ---: |
-| `01_single_linear_fp32` | Linear `128x128 -> 256` | 132,096 B | `1.669e-6` | `70.7 us` |
-| `02_mlp_2layer_fp32` | 2-Layer MLP `128x128 -> 256 -> 64` | 197,888 B | `5.722e-6` | `109.1 us`（`warmup=10, iters=50` 实测 `77.1 us`） |
-| `03_mlp_2layer_odd_fp32` | 奇数尾块 MLP `37x131 -> 259 -> 67` | 207,116 B | `4.292e-6` | `102.7 us` |
+| `01_single_linear_fp32` | FP32 Linear `128x128 -> 256` (`tiled`) | 132,096 B | `1.669e-6` | `74.2 us` (`w5/i20`) |
+| `02_mlp_2layer_fp32` | FP32 MLP `128x128 -> 256 -> 64` (`tiled`) | 197,888 B | `5.722e-6` | `92.3 us` (`w5/i20`) |
+| `03_mlp_2layer_odd_fp32` | FP32 奇数尾块 MLP `37x131 -> 259 -> 67` (`tiled`) | 207,116 B | `4.292e-6` | `106.0 us` (`w5/i20`) |
+| `04_mlp_2layer_fp16_nk` | FP16 MLP 原布局 NK `128x128 -> 256 -> 64` (`tiled`) | 99,584 B | `3.064e-5` | `97.4 us` (`w10/i50`) |
+| `05_mlp_2layer_fp16_kn` | FP16 MLP 预排 KN `128x128 -> 256 -> 64` (`wmma_64_aligned`) | 99,584 B | `6.068e-5` | `72.7 us` (`w10/i50`) |
 
 ## 6. 开发进度与后续规划
 
@@ -126,7 +128,11 @@ python3 tools/kwc.py examples/02_mlp_2layer_fp32.mlir --init-seed 42 --out-dir b
 - [x] V1.2：第 1 层 `kw` 图方言（6 个结构化 Op）、图级合法性校验 Pass 与共享策略分发 Pass
 - [x] V1.3：第 2 层 `kw_rt` 运行时方言、`TypeConverter`、显存生命周期插入与 LLVM Dialect 降级
 - [x] V1.4：`kwc` AOT 编译驱动、`weights.bin/json` 打包与纯 C++ `kw-run` 独立加载执行闭环（FP32 单 Linear + 常规/奇数尾块两层 MLP 全通过）
-- [ ] V2：FP16 显式精度语义、编译期权重预打包 Pass、Bias-ReLU 融合独立消融、`nsys`/`ncu` 性能归因与轻量 `torch.fx` 前端
+- [x] V2.1：FP16 显式精度语义（`kw.cast`/`kw_rt.cast`）、WMMA 64/128-tile 移植与细粒度运行期对齐保护、FP16 NK/KN 端到端对拍通过
+- [ ] V2.2：编译期权重预打包优化 Pass（`--kw-prepack-weights`）与共享权重/阈值覆盖验证
+- [ ] V2.3：独立 Bias-ReLU 算子融合 Pass（`--kw-fuse-bias-relu`）与融合 CUDA Kernel
+- [ ] V2.4：A/B/C/D 四组控制变量消融实验与 `nsys`/`ncu` 硬件性能归因
+- [ ] V2.5：轻量 `torch.fx` 前端导出与 Python `ctypes` 零拷贝双参考对拍
 - [ ] V3+：增量扩展 `Softmax` 验证可扩展性、按需显存复用 Pass、ONNX 前端与量化方向探索
 
-当前状态：V1 端到端 FP32 静态图 AOT 编译与 GPU 独立执行闭环已完成，项目正在持续开发中，下一阶段将推进 V2 优化与性能归因。
+当前状态：V1 全链路与 V2.1（FP16 + WMMA 执行路径）已完成并通过真卡验证，下一阶段将推进 V2.2 编译期权重预打包优化 Pass。

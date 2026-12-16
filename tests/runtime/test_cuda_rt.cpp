@@ -1,6 +1,7 @@
 #include "KernelWeave/Common/ABI.h"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cmath>
@@ -30,6 +31,18 @@ KwTensorDesc make_1d_f32(void* ptr, int64_t n) {
     d.sizes[0] = n;
     d.strides[0] = 1;
     return d;
+}
+
+KwTensorDesc make_2d_f16(void* ptr, int64_t r, int64_t c) {
+	KwTensorDesc d{};
+	d.data = ptr;
+	d.rank = 2;
+	d.dtype = KW_F16;
+	d.sizes[0] = r;
+	d.sizes[1] = c;
+	d.strides[0] = c;
+	d.strides[1] = 1;
+	return d;
 }
 
 void check_ok(int32_t status, const char* msg) {
@@ -65,6 +78,89 @@ std::vector<float> cpu_ref_linear_bias_relu(const std::vector<float>& x,
     }
     return out;
 }
+
+std::vector<float> cpu_ref_gemm_fp16(const std::vector<half>& x,
+                                     const std::vector<half>& w,
+                                     int M, int N, int K, bool transpose_b) {
+	std::vector<float> out(static_cast<size_t>(M) * N, 0.0f);
+	for (int i = 0; i < M; ++i) {
+		for (int j = 0; j < N; ++j) {
+			double acc = 0.0;
+			for (int k = 0; k < K; ++k) {
+				const float a_val = __half2float(x[static_cast<size_t>(i) * K + k]);
+				const float b_val = __half2float(
+					transpose_b ? w[static_cast<size_t>(j) * K + k]
+								: w[static_cast<size_t>(k) * N + j]);
+				acc += static_cast<double>(a_val) * static_cast<double>(b_val);
+			}
+			out[static_cast<size_t>(i) * N + j] = static_cast<float>(acc);
+		}
+	}
+	return out;
+}
+
+// 通用 FP16 GEMM 单测：支持人为制造输入/输出地址偏移以验证 16B 回退 tiled 与 32B 降级 general。
+void run_fp16_gemm_case(const char* name, int M, int N, int K,
+                        bool transpose_b, KwGemmCandidate candidate,
+                        size_t a_byte_offset, size_t c_byte_offset,
+                        cudaStream_t stream) {
+	std::vector<half> h_x(static_cast<size_t>(M) * K);
+	std::vector<half> h_w(static_cast<size_t>(N) * K);
+	for (size_t i = 0; i < h_x.size(); ++i)
+		h_x[i] = __float2half(static_cast<float>((static_cast<int>(i % 9) - 4)) * 0.125f);
+	for (size_t i = 0; i < h_w.size(); ++i)
+		h_w[i] = __float2half(static_cast<float>((static_cast<int>(i % 7) - 3)) * 0.125f);
+
+	auto ref = cpu_ref_gemm_fp16(h_x, h_w, M, N, K, transpose_b);
+
+	const size_t x_bytes = h_x.size() * sizeof(half);
+	const size_t w_bytes = h_w.size() * sizeof(half);
+	const size_t c_bytes = ref.size() * sizeof(float);
+
+	void *d_x_raw = nullptr, *d_w = nullptr, *d_c_raw = nullptr;
+	check_cuda(cudaMalloc(&d_x_raw, x_bytes + a_byte_offset), "cudaMalloc fp16 x");
+	check_cuda(cudaMalloc(&d_w, w_bytes), "cudaMalloc fp16 w");
+	check_cuda(cudaMalloc(&d_c_raw, c_bytes + c_byte_offset), "cudaMalloc fp16 c");
+
+	void* d_x = static_cast<uint8_t*>(d_x_raw) + a_byte_offset;
+	void* d_c = static_cast<uint8_t*>(d_c_raw) + c_byte_offset;
+
+	check_cuda(cudaMemcpyAsync(d_x, h_x.data(), x_bytes, cudaMemcpyHostToDevice, stream), "H2D fp16 x");
+	check_cuda(cudaMemcpyAsync(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice, stream), "H2D fp16 w");
+	check_cuda(cudaMemsetAsync(d_c, 0, c_bytes, stream), "memset fp16 c");
+
+	KwTensorDesc desc_x = make_2d_f16(d_x, M, K);
+	KwTensorDesc desc_w = transpose_b ? make_2d_f16(d_w, N, K) : make_2d_f16(d_w, K, N);
+	KwTensorDesc desc_c = make_2d_f32(d_c, M, N);
+
+	check_ok(kw_rt_gemm(&desc_x, &desc_w, &desc_c, transpose_b ? 1 : 0, candidate, stream), name);
+
+	std::vector<float> h_c(ref.size(), 0.0f);
+	check_cuda(cudaMemcpyAsync(h_c.data(), d_c, c_bytes, cudaMemcpyDeviceToHost, stream), "D2H fp16 c");
+	check_cuda(cudaStreamSynchronize(stream), "sync fp16 gemm");
+
+	float max_err = 0.0f;
+	for (size_t i = 0; i < ref.size(); ++i) {
+		if (!std::isfinite(h_c[i]) || !std::isfinite(ref[i])) {
+			std::fprintf(stderr, "FAIL: %s non-finite at %zu\n", name, i);
+			std::exit(1);
+		}
+		max_err = std::max(max_err, std::fabs(h_c[i] - ref[i]));
+	}
+	std::printf("[PASS] %-28s (%dx%dx%d, trans_b=%d, cand=%d, off=%zu/%zu) max_abs_err=%.3e\n",
+		name, M, N, K, transpose_b ? 1 : 0, static_cast<int>(candidate),
+		a_byte_offset, c_byte_offset, max_err);
+	// WMMA 与 CPU double 累加顺序不同，允许 FP32 累加舍入误差 1e-3
+	if (max_err > 1e-3f) {
+		std::fprintf(stderr, "FAIL: %s max_err=%.6f > 1e-3\n", name, max_err);
+		std::exit(1);
+	}
+
+	cudaFree(d_x_raw);
+	cudaFree(d_w);
+	cudaFree(d_c_raw);
+}
+
 
 void run_case(const char* name, int M, int N, int K, bool transpose_b, cudaStream_t stream) {
     std::vector<float> h_x(static_cast<size_t>(M) * K);
@@ -142,6 +238,52 @@ void run_case(const char* name, int M, int N, int K, bool transpose_b, cudaStrea
     cudaFree(d_out);
 }
 
+void run_cast_case(cudaStream_t stream) {
+	const int M = 37, N = 131;
+	const size_t total = static_cast<size_t>(M) * N;
+	std::vector<float> h_in(total);
+	for (size_t i = 0; i < total; ++i)
+		h_in[i] = static_cast<float>((static_cast<int>(i % 19) - 9)) * 0.37f;
+
+	void *d_f32_in = nullptr, *d_f16 = nullptr, *d_f32_out = nullptr, *d_f32_copy = nullptr;
+	check_cuda(cudaMalloc(&d_f32_in, total * sizeof(float)), "malloc cast in");
+	check_cuda(cudaMalloc(&d_f16, total * sizeof(half)), "malloc cast f16");
+	check_cuda(cudaMalloc(&d_f32_out, total * sizeof(float)), "malloc cast out");
+	check_cuda(cudaMalloc(&d_f32_copy, total * sizeof(float)), "malloc cast d2d");
+	check_cuda(cudaMemcpyAsync(d_f32_in, h_in.data(), total * sizeof(float),
+		cudaMemcpyHostToDevice, stream), "H2D cast");
+
+	KwTensorDesc desc_in = make_2d_f32(d_f32_in, M, N);
+	KwTensorDesc desc_f16 = make_2d_f16(d_f16, M, N);
+	KwTensorDesc desc_out = make_2d_f32(d_f32_out, M, N);
+	KwTensorDesc desc_copy = make_2d_f32(d_f32_copy, M, N);
+
+	check_ok(kw_rt_cast(&desc_in, &desc_f16, stream), "cast f32->f16");
+	check_ok(kw_rt_cast(&desc_f16, &desc_out, stream), "cast f16->f32");
+	check_ok(kw_rt_cast(&desc_in, &desc_copy, stream), "cast f32->f32 d2d");
+
+	std::vector<float> h_out(total), h_copy(total);
+	check_cuda(cudaMemcpyAsync(h_out.data(), d_f32_out, total * sizeof(float),
+		cudaMemcpyDeviceToHost, stream), "D2H cast out");
+	check_cuda(cudaMemcpyAsync(h_copy.data(), d_f32_copy, total * sizeof(float),
+		cudaMemcpyDeviceToHost, stream), "D2H cast copy");
+	check_cuda(cudaStreamSynchronize(stream), "sync cast");
+
+	for (size_t i = 0; i < total; ++i) {
+		const float expected_roundtrip = __half2float(__float2half(h_in[i]));
+		if (h_out[i] != expected_roundtrip || h_copy[i] != h_in[i]) {
+			std::fprintf(stderr, "FAIL: cast mismatch at %zu\n", i);
+			std::exit(1);
+		}
+	}
+	std::printf("[PASS] %-28s (%dx%d f32->f16->f32 & f32->f32 exact)\n", "cast_roundtrip_and_d2d", M, N);
+
+	cudaFree(d_f32_in);
+	cudaFree(d_f16);
+	cudaFree(d_f32_out);
+	cudaFree(d_f32_copy);
+}
+
 }  // namespace
 
 int main() {
@@ -152,7 +294,19 @@ int main() {
     run_case("aligned_nk_trans_b", 128, 256, 128, true, stream);
     run_case("odd_tail_nk_trans_b", 37, 259, 131, true, stream);
 
-    check_cuda(cudaStreamDestroy(stream), "destroy stream");
-    std::printf("All KernelWeave CUDA Runtime V1.1 unit tests passed!\n");
+    // FP16 tiled / WMMA 64 & 128 (aligned + general) / 对齐安全回退与降级 / Cast
+	run_fp16_gemm_case("fp16_nk_trans_b_tiled", 128, 256, 128, true, KW_GEMM_TILED, 0, 0, stream);
+	run_fp16_gemm_case("fp16_wmma_64_aligned", 128, 256, 128, false, KW_GEMM_WMMA_64_ALIGNED, 0, 0, stream);
+	run_fp16_gemm_case("fp16_wmma_64_general", 131, 259, 137, false, KW_GEMM_WMMA_64_GENERAL, 0, 0, stream);
+	run_fp16_gemm_case("fp16_wmma_128_aligned", 1024, 1024, 128, false, KW_GEMM_WMMA_128_ALIGNED, 0, 0, stream);
+	run_fp16_gemm_case("fp16_wmma_128_general", 1027, 1029, 131, false, KW_GEMM_WMMA_128_GENERAL, 0, 0, stream);
+	// 编译期选中 WMMA_64_ALIGNED，但运行期输入偏移 2B（非 16B 对齐）-> 应安全回退 tiled
+	run_fp16_gemm_case("fp16_unaligned_in_fallback", 128, 256, 128, false, KW_GEMM_WMMA_64_ALIGNED, 2, 0, stream);
+	// 编译期选中 WMMA_64_ALIGNED，但运行期输出偏移 16B（非 32B 对齐）-> 应安全降级 wmma_64_general
+	run_fp16_gemm_case("fp16_unaligned_out_downgrade", 128, 256, 128, false, KW_GEMM_WMMA_64_ALIGNED, 0, 16, stream);
+	run_cast_case(stream);
+
+	check_cuda(cudaStreamDestroy(stream), "destroy stream");
+	std::printf("All KernelWeave CUDA Runtime unit tests passed!\n");
     return 0;
 }

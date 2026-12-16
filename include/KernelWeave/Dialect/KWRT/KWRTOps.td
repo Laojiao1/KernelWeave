@@ -79,4 +79,18 @@ def KWRT_ReluOp : KWRT_Op<"relu"> {
 		"`(` type($input) `,` type($dst) `,` type($stream) `)`";
 }
 
+// 7. DPS 风格显式类型转换与同类型设备拷贝（对应 kw_rt_cast）。
+// 注意：向 dst 显存写入具有副作用，严禁标注 Pure。
+def KWRT_CastOp : KWRT_Op<"cast"> {
+	let summary = "Launch runtime dtype cast or same-dtype device copy into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$input,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream
+	);
+	let assemblyFormat =
+		"$input `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($input) `,` type($dst) `,` type($stream) `)`";
+}
+
 #endif // KERNELWEAVE_DIALECT_KWRT_KWRTOPS_TD

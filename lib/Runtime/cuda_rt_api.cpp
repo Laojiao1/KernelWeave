@@ -75,26 +75,36 @@ int32_t kw_rt_gemm(const KwTensorDesc* a, const KwTensorDesc* b, const KwTensorD
     const auto input_dtype = static_cast<KwDType>(a->dtype);
     if (b->dtype != a->dtype || c->dtype != KW_F32) return KW_ERR_UNSUPPORTED;
 
-    // 若调用方传 AUTO，复用共享策略表决定候选实现；V1 先支持 FP32 tiled，V2 接入 FP16 WMMA。
-    KwGemmCandidate selected = static_cast<KwGemmCandidate>(candidate);
-    if (selected == KW_GEMM_AUTO) {
-        selected = kw::selectGemmCandidate(input_dtype, transpose_b != 0, M, N, K);
-    }
+    // 仅当调用方传 AUTO 时由 Runtime 按默认共享策略选择；显式候选采用编译期性能决策
+	KwGemmCandidate selected = static_cast<KwGemmCandidate>(candidate);
+	if (selected == KW_GEMM_AUTO) {
+		selected = kw::selectGemmCandidate(input_dtype, transpose_b != 0, M, N, K);
+	}
 
-    if (input_dtype == KW_F32 && selected == KW_GEMM_TILED) {
-        return check_cuda(
-            kw::runtime::launch_gemm_fp32(
-                static_cast<const float*>(a->data),
-                static_cast<const float*>(b->data),
-                static_cast<float*>(c->data),
-                static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
-                transpose_b != 0, static_cast<cudaStream_t>(stream)),
-            "launch_gemm_fp32");
-    }
+	if (input_dtype == KW_F32 && selected == KW_GEMM_TILED) {
+		return check_cuda(
+			kw::runtime::launch_gemm_fp32(
+				static_cast<const float*>(a->data),
+				static_cast<const float*>(b->data),
+				static_cast<float*>(c->data),
+				static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+				transpose_b != 0, static_cast<cudaStream_t>(stream)),
+			"launch_gemm_fp32");
+	}
 
-    std::fprintf(stderr, "[KernelWeave RT] unsupported gemm dtype=%d candidate=%s\n",
-                a->dtype, kw::gemmCandidateName(selected));
-    return KW_ERR_UNSUPPORTED;
+	if (input_dtype == KW_F16) {
+		return check_cuda(
+			kw::runtime::launch_gemm_fp16(
+				a->data, b->data,
+				static_cast<float*>(c->data),
+				static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+				transpose_b != 0, selected, static_cast<cudaStream_t>(stream)),
+			"launch_gemm_fp16");
+	}
+
+	std::fprintf(stderr, "[KernelWeave RT] unsupported gemm dtype=%d candidate=%s\n",
+		a->dtype, kw::gemmCandidateName(selected));
+	return KW_ERR_UNSUPPORTED;
 }
 
 int32_t kw_rt_bias_add(const KwTensorDesc* input, const KwTensorDesc* bias,
@@ -137,6 +147,31 @@ int32_t kw_rt_relu(const KwTensorDesc* input, const KwTensorDesc* output, void* 
             static_cast<float*>(output->data),
             total, static_cast<cudaStream_t>(stream)),
         "launch_relu_fp32");
+}
+
+int32_t kw_rt_cast(const KwTensorDesc* input, const KwTensorDesc* output, void* stream) {
+	if (!is_contiguous(input) || !is_contiguous(output))
+		return KW_ERR_INVALID_ARG;
+	if (input->rank != output->rank)
+		return KW_ERR_INVALID_ARG;
+	int64_t total = 1;
+	for (int i = 0; i < input->rank; ++i) {
+		if (input->sizes[i] != output->sizes[i])
+			return KW_ERR_INVALID_ARG;
+		total *= input->sizes[i];
+	}
+	const bool src_ok = (input->dtype == KW_F32 || input->dtype == KW_F16);
+	const bool dst_ok = (output->dtype == KW_F32 || output->dtype == KW_F16);
+	if (!src_ok || !dst_ok)
+		return KW_ERR_UNSUPPORTED;
+
+	return check_cuda(
+		kw::runtime::launch_cast(
+			input->data, output->data,
+			static_cast<KwDType>(input->dtype),
+			static_cast<KwDType>(output->dtype),
+			total, static_cast<cudaStream_t>(stream)),
+		"launch_cast");
 }
 
 }  // extern "C"

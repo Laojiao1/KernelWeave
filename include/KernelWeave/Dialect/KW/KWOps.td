@@ -89,4 +89,15 @@ def KW_ReluOp : KW_Op<"relu", [Pure]> {
 	let hasVerifier = 1;
 }
 
+// 7. 显示显式元素类型转换（f32 <-> f16）：仅在图层标 Pure，规范化仅消除同类型恒等转换
+def KW_CastOp : KW_Op<"cast", [Pure]> {
+	let summary = "Explicit elementwise dtype cast between f32 and f16";
+	let arguments = (ins KW_Tensor:$input);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+	let hasVerifier = 1;
+	// 启用规范化钩子，对应 KWOps.cpp 中的 CastOp::getCanonicalizationPatterns
+	let hasCanonicalizer = 1;
+}
+
 #endif // KERNELWEAVE_DIALECT_KW_KWOPS_TD

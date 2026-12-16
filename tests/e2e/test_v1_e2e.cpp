@@ -87,6 +87,13 @@ void verifyAndPrint(
 	float max_abs = 0.0f;
 	size_t worst_idx = 0;
 	for (size_t i = 0; i < ref_out.size(); ++i) {
+		// 防止 NaN 元素被静默处理
+		if (!std::isfinite(gpu_out[i]) || !std::isfinite(ref_out[i])) {
+			std::fprintf(stderr,
+				"[FAIL] %-26s non-finite value at idx=%zu (gpu=%f, ref=%f)\n",
+				case_name.c_str(), i, gpu_out[i], ref_out[i]);
+			throw std::runtime_error("Non-finite value in E2E case: " + case_name);
+		}
 		float diff = std::fabs(gpu_out[i] - ref_out[i]);
 		if (diff > max_abs) {
 			max_abs = diff;

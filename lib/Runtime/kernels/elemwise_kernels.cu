@@ -1,14 +1,13 @@
 #include "kernels.h"
+#include <cuda_fp16.h>
 
 namespace kw::runtime {
 namespace {
 
 constexpr int kThreads = 256;
 
-__global__ void bias_add_fp32_kernel(const float* __restrict__ input,
-                                     const float* __restrict__ bias,
-                                     float* __restrict__ output,
-                                     int M, int N) {
+__global__ void bias_add_fp32_kernel(const float* __restrict__ input, const float* __restrict__ bias,
+    float* __restrict__ output, int M, int N) {
     const int64_t total = static_cast<int64_t>(M) * N;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < total) {
@@ -18,14 +17,29 @@ __global__ void bias_add_fp32_kernel(const float* __restrict__ input,
     }
 }
 
-__global__ void relu_fp32_kernel(const float* __restrict__ input,
-                                 float* __restrict__ output,
-                                 int64_t total_elems) {
+__global__ void relu_fp32_kernel(const float* __restrict__ input, float* __restrict__ output,
+    int64_t total_elems) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < total_elems) {
         const float v = input[idx];
         output[idx] = v > 0.0f ? v : 0.0f;
     }
+}
+
+__global__ void cast_f32_to_f16_kernel(const float* __restrict__ input, half* __restrict__ output, 
+    int64_t total_elems) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < total_elems) {
+		output[idx] = __float2half(input[idx]);
+	}
+}
+
+__global__ void cast_f16_to_f32_kernel(const half* __restrict__ input, float* __restrict__ output,
+	int64_t total_elems) {
+	const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < total_elems) {
+		output[idx] = __half2float(input[idx]);
+	}
 }
 
 }  // namespace
@@ -45,6 +59,28 @@ cudaError_t launch_relu_fp32(const float* input, float* output,
     const int blocks = static_cast<int>((total_elems + kThreads - 1) / kThreads);
     relu_fp32_kernel<<<blocks, kThreads, 0, stream>>>(input, output, total_elems);
     return cudaGetLastError();
+}
+
+cudaError_t launch_cast(const void* input, void* output, KwDType src_dtype, KwDType dst_dtype,
+	int64_t total_elems, cudaStream_t stream) {
+	if (total_elems == 0) return cudaSuccess;
+	if (src_dtype == dst_dtype) {
+		const size_t elem_bytes = (src_dtype == KW_F16) ? 2 : 4;
+		return cudaMemcpyAsync(output, input, static_cast<size_t>(total_elems) * elem_bytes,
+			cudaMemcpyDeviceToDevice, stream);
+	}
+	const int blocks = static_cast<int>((total_elems + kThreads - 1) / kThreads);
+	if (src_dtype == KW_F32 && dst_dtype == KW_F16) {
+		cast_f32_to_f16_kernel<<<blocks, kThreads, 0, stream>>>(
+			static_cast<const float*>(input), static_cast<half*>(output), total_elems);
+		return cudaGetLastError();
+	}
+	if (src_dtype == KW_F16 && dst_dtype == KW_F32) {
+		cast_f16_to_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+			static_cast<const half*>(input), static_cast<float*>(output), total_elems);
+		return cudaGetLastError();
+	}
+	return cudaErrorInvalidValue;
 }
 
 }  // namespace kw::runtime

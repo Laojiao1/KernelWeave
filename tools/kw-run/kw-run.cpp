@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <cuda_fp16.h>
 
 namespace {
 
@@ -424,13 +425,19 @@ int main(int argc, char** argv) {
 					throw std::runtime_error("Input file byte size does not match model input shape");
 				}
 			} else {
-				// 未指定 --input 时填充确定性小数值，方便独立 CLI 快速压测。
+				// 未指定 --input 时填充确定性小数值，方便独立 CLI 快速压测（同时支持 FP32 与 FP16）。
 				host_in.resize(static_cast<size_t>(spec.nbytes), 0);
 				if (spec.dtype == KW_F32) {
 					float* fptr = reinterpret_cast<float*>(host_in.data());
 					int64_t n = spec.nbytes / 4;
 					for (int64_t k = 0; k < n; ++k) {
 						fptr[k] = static_cast<float>((k % 13) - 6) * 0.1f;
+					}
+				} else if (spec.dtype == KW_F16) {
+					half* hptr = reinterpret_cast<half*>(host_in.data());
+					int64_t n = spec.nbytes / 2;
+					for (int64_t k = 0; k < n; ++k) {
+						hptr[k] = __float2half(static_cast<float>((k % 13) - 6) * 0.1f);
 					}
 				}
 			}

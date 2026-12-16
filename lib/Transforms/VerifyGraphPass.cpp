@@ -13,6 +13,8 @@ bool isSupportedGraphTensor(Type type) {
 	auto tensorType = llvm::dyn_cast<RankedTensorType>(type);
 	if (!tensorType || !tensorType.hasStaticShape())
 		return false;
+	if (tensorType.getRank() < 1 || tensorType.getRank() > 4)
+		return false;
 	if (!tensorType.getElementType().isF32() && !tensorType.getElementType().isF16())
 		return false;
 	for (int64_t dim : tensorType.getShape()) {

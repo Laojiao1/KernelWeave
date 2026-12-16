@@ -32,3 +32,8 @@ target_link_libraries(kw-run PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 # 端到端 AOT 回归测试：调用 kwc.py + 全新 kw-run 进程并与 CPU double 参考对拍
 add_executable(test_v1_e2e "${KW_ROOT}/tests/e2e/test_v1_e2e.cpp")
 target_compile_definitions(test_v1_e2e PRIVATE KW_ROOT_DIR="${KW_ROOT}")
+
+# FP16 端到端 AOT 回归测试（含 NK vs KN 对照与末层 Cast / 恒等返回验证）
+add_executable(test_v2_fp16_e2e "${KW_ROOT}/tests/e2e/test_v2_fp16_e2e.cpp")
+target_link_libraries(test_v2_fp16_e2e PRIVATE CUDA::cudart)
+target_compile_definitions(test_v2_fp16_e2e PRIVATE KW_ROOT_DIR="${KW_ROOT}")

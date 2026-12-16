@@ -53,7 +53,7 @@ static Value acquireDstBuffer(Operation *op, Type dstBufType,
 	return rewriter.create<kw_rt::AllocOp>(op->getLoc(), dstBufType, getStreamArg(block));
 }
 
-// 1. 清除顶层 kw.weight 声明（权重元信息在降级前由 kwc.py 读取，运行期通过 %weights 表按名查找）。
+// 清除顶层 kw.weight 声明（权重元信息在降级前由 kwc.py 读取，运行期通过 %weights 表按名查找）。
 struct WeightOpLowering : public OpConversionPattern<WeightOp> {
 	using OpConversionPattern::OpConversionPattern;
 
@@ -64,7 +64,7 @@ struct WeightOpLowering : public OpConversionPattern<WeightOp> {
 	}
 };
 
-// 2. 改写 func.func 签名为 DPS 形式：(%in..., %out..., %weights, %stream) -> i32。
+// 改写 func.func 签名为 DPS 形式：(%in..., %out..., %weights, %stream) -> i32。
 struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 	// 改写需要用到统计信息，所以需要 funcInfoMap
 	FuncOpLowering(TypeConverter &tc, MLIRContext *ctx,
@@ -77,7 +77,7 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 		TypeConverter::SignatureConversion sigConv(oldTy.getNumInputs());
 
 		SmallVector<Type> newInputs;
-		// 2.1 原输入张量逐个通过 TypeConverter 转为 !kw_rt.buffer
+		// 原输入张量逐个通过 TypeConverter 转为 !kw_rt.buffer
 		for (auto [idx, inTy] : llvm::enumerate(oldTy.getInputs())) {
 			Type converted = getTypeConverter()->convertType(inTy); // 把 tensor 转成 !kw_rt.buffer<tensor<...>>
 			if (!converted)
@@ -85,7 +85,7 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 			sigConv.addInputs(idx, converted);
 			newInputs.push_back(converted);
 		}
-		// 2.2 原返回值追加到参数列表末尾作为调用方提供的输出缓冲 %out_0..%out_{N-1}
+		// 原返回值追加到参数列表末尾作为调用方提供的输出缓冲 %out_0..%out_{N-1}
 		for (Type resTy : oldTy.getResults()) {
 			Type converted = getTypeConverter()->convertType(resTy);
 			if (!converted)
@@ -93,7 +93,7 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 			sigConv.addInputs(converted);
 			newInputs.push_back(converted);
 		}
-		// 2.3 追加运行时权重表与 CUDA 流句柄参数
+		// 追加运行时权重表与 CUDA 流句柄参数
 		Type wtTy = kw_rt::WeightTableType::get(getContext());
 		Type stTy = kw_rt::StreamType::get(getContext());
 		sigConv.addInputs(wtTy);
@@ -118,7 +118,7 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 	llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
 };
 
-// 3. kw.get_weight @w1 -> kw_rt.get_weight %weights {name = "w1"}
+// kw.get_weight @w1 -> kw_rt.get_weight %weights {name = "w1"}
 struct GetWeightOpLowering : public OpConversionPattern<GetWeightOp> {
 	// 方法内无需用到 funcInfoMap，所以这里只需要继承父类构造函数即可
 	using OpConversionPattern::OpConversionPattern;
@@ -133,7 +133,7 @@ struct GetWeightOpLowering : public OpConversionPattern<GetWeightOp> {
 	}
 };
 
-// 4. kw.matmul -> [kw_rt.alloc] + kw_rt.gemm
+// kw.matmul -> [kw_rt.alloc] + kw_rt.gemm
 struct MatMulOpLowering : public OpConversionPattern<MatMulOp> {
 	MatMulOpLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
@@ -164,7 +164,7 @@ struct MatMulOpLowering : public OpConversionPattern<MatMulOp> {
 	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
 };
 
-// 5. kw.bias_add -> [kw_rt.alloc] + kw_rt.bias_add
+// kw.bias_add -> [kw_rt.alloc] + kw_rt.bias_add
 struct BiasAddOpLowering : public OpConversionPattern<BiasAddOp> {
 	BiasAddOpLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
@@ -187,7 +187,7 @@ struct BiasAddOpLowering : public OpConversionPattern<BiasAddOp> {
 	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
 };
 
-// 6. kw.relu -> [kw_rt.alloc] + kw_rt.relu
+// kw.relu -> [kw_rt.alloc] + kw_rt.relu
 struct ReluOpLowering : public OpConversionPattern<ReluOp> {
 	ReluOpLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
@@ -209,7 +209,29 @@ struct ReluOpLowering : public OpConversionPattern<ReluOp> {
 	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
 };
 
-// 7. func.return %y -> func.return %c0_i32（状态码 0）
+// kw.cast -> [kw_rt.alloc] + kw_rt.cast
+struct CastOpLowering : public OpConversionPattern<CastOp> {
+	CastOpLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
+		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
+
+	LogicalResult matchAndRewrite(CastOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto funcOp = op->getParentOfType<func::FuncOp>();
+		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		Value stream = getStreamArg(op->getBlock());
+
+		rewriter.create<kw_rt::CastOp>(op.getLoc(), adaptor.getInput(), dst, stream);
+		rewriter.replaceOp(op, dst);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
+};
+
+// func.return %y -> func.return %c0_i32（状态码 0）
 struct ReturnOpLowering : public OpConversionPattern<func::ReturnOp> {
 	ReturnOpLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
@@ -224,9 +246,13 @@ struct ReturnOpLowering : public OpConversionPattern<func::ReturnOp> {
 		// 校验每个返回值都确实已经写入了对应的调用方输出缓冲 %out_j，避免漏拷贝导致静默错误
 		for (auto [idx, val] : llvm::enumerate(adaptor.getOperands())) { // 拿到原本要 return 的值
 			Value expectedOut = block->getArgument(info.numInputs + idx); // 算出输出缓存参数的 Block 参数列表中的位置
-			// 如果返回值不是期望的结果，报错
+			// 如果返回值不是期望的结果，分两种情况：
 			if (val != expectedOut) {
-				return op.emitOpError("V1 requires each returned tensor to be produced directly by a compute op");
+				if (val.getType() != expectedOut.getType()) {
+					return op.emitOpError("returned buffer type ") << val.getType()
+						<< " does not match output buffer type " << expectedOut.getType();
+				}
+				rewriter.create<kw_rt::CastOp>(op.getLoc(), val, expectedOut, getStreamArg(block));
 			}
 		}
 
@@ -277,7 +303,7 @@ struct LowerKWToKWRTPass
 					// 找这个值是由哪个算子算出来的
 					Operation *defOp = operand.getDefiningOp();
 					// 只有当算子存在，结果只被 return 用了一次，且属于以下三个算子时候：
-					if (defOp && defOp->hasOneUse() && llvm::isa<MatMulOp, BiasAddOp, ReluOp>(defOp)) {
+					if (defOp && defOp->hasOneUse() && llvm::isa<MatMulOp, BiasAddOp, ReluOp, CastOp>(defOp)) {
 						info.directOutputSlot[defOp] = idx; // 将结果直接写进第 idx 个输出缓冲 %out_idx，不造中间 buffer
 					}
 				}
@@ -314,7 +340,7 @@ struct LowerKWToKWRTPass
 		RewritePatternSet patterns(ctx); // 收集所有改写规则的容器
 		patterns.add<WeightOpLowering, GetWeightOpLowering>(typeConverter, ctx);
 		patterns.add<FuncOpLowering>(typeConverter, ctx, funcInfoMap);
-		patterns.add<MatMulOpLowering, BiasAddOpLowering, ReluOpLowering, ReturnOpLowering>(typeConverter, ctx, funcInfoMap);
+		patterns.add<MatMulOpLowering, BiasAddOpLowering, ReluOpLowering, CastOpLowering, ReturnOpLowering>(typeConverter, ctx, funcInfoMap);
 
 		// 如果在转换的过程中遇到不合法的算子没被改掉、或者某个 Pattern 返回 failure()
 		if (failed(applyFullConversion(module, target, std::move(patterns)))) {

@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import struct
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -128,12 +129,16 @@ def transpose_2d_bytes(raw: bytes, src_rows: int, src_cols: int, elem_bytes: int
 
 
 def generate_deterministic_bytes(n_elems: int, dtype: str, seed: int) -> bytes:
-	"""在未提供外部权重目录时，按确定性种子生成可复现的测试权重字节。"""
-	if dtype != "f32":
-		raise ValueError(f"--init-seed deterministic generator currently supports f32 only, got {dtype}")
+	"""在未提供外部权重目录时，按确定性种子生成可复现的 FP32/FP16 测试权重字节（纯标准库）。"""
 	rng = random.Random(seed)
-	buf = array.array("f", (rng.uniform(-0.25, 0.25) for _ in range(n_elems)))
-	return buf.tobytes()
+	if dtype == "f32":
+		buf = array.array("f", (rng.uniform(-0.25, 0.25) for _ in range(n_elems)))
+		return buf.tobytes()
+	if dtype == "f16":
+		# Python 3.8 标准库 struct 原生支持 IEEE-754 binary16 ('e')，零 NumPy 依赖。
+		vals = [rng.uniform(-0.25, 0.25) for _ in range(n_elems)]
+		return struct.pack(f"<{n_elems}e", *vals)
+	raise ValueError(f"Unsupported dtype for --init-seed: {dtype}")
 
 
 def pack_weights(
