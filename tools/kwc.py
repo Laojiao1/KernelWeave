@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import struct
+import hashlib
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -140,6 +141,12 @@ def generate_deterministic_bytes(n_elems: int, dtype: str, seed: int) -> bytes:
 		return struct.pack(f"<{n_elems}e", *vals)
 	raise ValueError(f"Unsupported dtype for --init-seed: {dtype}")
 
+def derive_weight_seed(base_seed: int, source: str) -> int:
+	"""基于 source 名称的 SHA-256 派生跨进程稳定种子（禁用带随机盐的内置 hash()），
+	保证权重预打包或重排符号顺序后，同一 --init-seed 生成的原始权重字节完全一致。"""
+	digest = hashlib.sha256(source.encode("utf-8")).digest()
+	return base_seed + int.from_bytes(digest[:8], byteorder="little")
+
 
 def pack_weights(
 	weights_meta: List[Dict[str, Any]],
@@ -172,8 +179,8 @@ def pack_weights(
 					f"expected {expected_nbytes} for shape {shape} ({dtype})"
 				)
 		elif init_seed is not None:
-			# 每个权重使用不同派生种子，避免各层权重完全相同掩盖矩阵转置或索引 Bug。
-			raw = generate_deterministic_bytes(n_elems, dtype, init_seed + idx * 1009)
+			# 按原始权重 source 名称派生稳定种子，确保预打包增删/重排符号不改变原始权重数值。
+			raw = generate_deterministic_bytes(n_elems, dtype, derive_weight_seed(init_seed, w["source"]))
 		else:
 			raise RuntimeError(
 				"Model declares kw.weight entries; please pass either --weights-dir <dir> or --init-seed <int>"
@@ -249,6 +256,10 @@ def main() -> int:
 	parser.add_argument("--small-tile-dim-limit", type=int, default=None, help="Override --kw-dispatch-gemm small-tile-dim-limit")
 	parser.add_argument("--keep-temps", action="store_true", help="Keep intermediate .mlir/.ll/.o files in out-dir")
 	parser.add_argument("--verbose", action="store_true", help="Print executed toolchain commands")
+	parser.add_argument("--prepack", dest="prepack", action="store_true", help="Enable compile-time FP16 weight prepacking (--kw-prepack-weights)")
+	parser.add_argument("--no-prepack", dest="prepack", action="store_false", help="Disable compile-time FP16 weight prepacking (default)")
+	parser.set_defaults(prepack=False)
+	parser.add_argument("--dump-ir-dir", type=pathlib.Path, default=None, help="Dump exact pipeline .kw.mlir/.kw_rt.mlir/.ll into this directory")
 	args = parser.parse_args()
 
 	if not args.input_mlir.is_file():
@@ -274,34 +285,36 @@ def main() -> int:
 	out_dir.mkdir(parents=True, exist_ok=True)
 
 	kw_ir_path = out_dir / "model.kw.mlir"
+	kw_rt_ir_path = out_dir / "model.kw_rt.mlir"
 	llvm_mlir_path = out_dir / "model.llvm.mlir"
 	ll_path = out_dir / "model.ll"
 	obj_path = out_dir / "model.o"
 	so_path = out_dir / "model.so"
 
-	# 组装分发 Pass 参数，保持编译器命令行可配置硬件阈值。
-	dispatch_opts = []
+	# 组装共享策略参数，同步透传给 --kw-prepack-weights 与 --kw-dispatch-gemm，避免两边阈值不一致。
+	policy_opts = []
 	if args.min_wmma_work is not None:
-		dispatch_opts.append(f"min-wmma-work={args.min_wmma_work}")
+		policy_opts.append(f"min-wmma-work={args.min_wmma_work}")
 	if args.small_tile_dim_limit is not None:
-		dispatch_opts.append(f"small-tile-dim-limit={args.small_tile_dim_limit}")
-	dispatch_flag = "--kw-dispatch-gemm"
-	if dispatch_opts:
-		dispatch_flag = f"--kw-dispatch-gemm={' '.join(dispatch_opts)}"
+		policy_opts.append(f"small-tile-dim-limit={args.small_tile_dim_limit}")
 
-	# 第 1 步：图校验 + 规范化/公共子表达式/死权重清理 + 候选分发，产出稳定第 1 层 IR。
+	dispatch_flag = "--kw-dispatch-gemm"
+	if policy_opts:
+		dispatch_flag = f"--kw-dispatch-gemm={' '.join(policy_opts)}"
+
+	# 第 1 步：图校验 -> 规范化/CSE -> [可选预打包 -> 规范化 -> 死符号清理] -> 候选分发。
+	mid_passes = ["--kw-verify-graph", "--canonicalize", "--cse"]
+	if args.prepack:
+		prepack_flag = "--kw-prepack-weights"
+		if policy_opts:
+			prepack_flag = f"--kw-prepack-weights={' '.join(policy_opts)}"
+		mid_passes.extend([prepack_flag, "--canonicalize", "--symbol-dce"])
+	else:
+		mid_passes.append("--symbol-dce")
+	mid_passes.append(dispatch_flag)
+
 	run_cmd(
-		[
-			kw_opt,
-			str(args.input_mlir),
-			"--kw-verify-graph",
-			"--canonicalize",
-			"--cse",
-			"--symbol-dce",
-			dispatch_flag,
-			"-o",
-			str(kw_ir_path),
-		],
+		[kw_opt, str(args.input_mlir)] + mid_passes + ["-o", str(kw_ir_path)],
 		verbose=args.verbose,
 	)
 
@@ -329,17 +342,20 @@ def main() -> int:
 	)
 
 	# 第 3 步：第 1 层 kw -> 第 2 层 kw_rt -> 第 3 层 LLVM Dialect。
-	run_cmd(
-		[
-			kw_opt,
-			str(kw_ir_path),
-			"--kw-lower-to-rt",
-			"--kw-lower-to-llvm",
-			"-o",
-			str(llvm_mlir_path),
-		],
-		verbose=args.verbose,
-	)
+	if args.dump_ir_dir is not None or args.keep_temps:
+		run_cmd(
+			[kw_opt, str(kw_ir_path), "--kw-lower-to-rt", "-o", str(kw_rt_ir_path)],
+			verbose=args.verbose,
+		)
+		run_cmd(
+			[kw_opt, str(kw_rt_ir_path), "--kw-lower-to-llvm", "-o", str(llvm_mlir_path)],
+			verbose=args.verbose,
+		)
+	else:
+		run_cmd(
+			[kw_opt, str(kw_ir_path), "--kw-lower-to-rt", "--kw-lower-to-llvm", "-o", str(llvm_mlir_path)],
+			verbose=args.verbose,
+		)
 
 	# 第 4 步：LLVM Dialect -> 标准 LLVM IR (.ll)。
 	run_cmd(
@@ -369,8 +385,16 @@ def main() -> int:
 		verbose=args.verbose,
 	)
 
+	if args.dump_ir_dir is not None:
+		dump_dir = args.dump_ir_dir.resolve()
+		dump_dir.mkdir(parents=True, exist_ok=True)
+		stem = args.input_mlir.stem
+		shutil.copy2(kw_ir_path, dump_dir / f"{stem}.kw.mlir")
+		shutil.copy2(kw_rt_ir_path, dump_dir / f"{stem}.kw_rt.mlir")
+		shutil.copy2(ll_path, dump_dir / f"{stem}.ll")
+
 	if not args.keep_temps:
-		for temp_file in (kw_ir_path, llvm_mlir_path, ll_path, obj_path):
+		for temp_file in (kw_ir_path, kw_rt_ir_path, llvm_mlir_path, ll_path, obj_path):
 			if temp_file.exists():
 				temp_file.unlink()
 

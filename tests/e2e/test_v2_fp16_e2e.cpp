@@ -218,6 +218,129 @@ void runCastTerminalCases(const fs::path& kw_root) {
 	verifyF32("cast_identity_f32_return", gpu_id, x, 0.0f);
 }
 
+std::string readText(const fs::path& path) {
+	std::ifstream ifs(path);
+	if (!ifs)
+		throw std::runtime_error("Failed to open text file: " + path.string());
+	return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+void assertContains(const std::string& haystack, const std::string& needle, const std::string& ctx) {
+	if (haystack.find(needle) == std::string::npos) {
+		throw std::runtime_error("Expected substring '" + needle + "' not found in " + ctx);
+	}
+}
+
+// V2.2 验证 1：同一份 04_mlp_2layer_fp16_nk.mlir 与同一份原始权重，仅切换 --no-prepack vs --prepack
+void runAutoPrepackMlpCase(const fs::path& kw_root) {
+	const int M = 128, K = 128, H = 256, N = 64;
+	fs::path base_dir = kw_root / "build" / "e2e" / "v2_2_auto_prepack_mlp";
+	fs::path raw_dir = base_dir / "raw_fp16";
+	fs::create_directories(raw_dir);
+
+	auto x = toHalfVec(makeRandomF32(M * K, 701));
+	auto w1 = toHalfVec(makeRandomF32(H * K, 702));
+	auto b1 = makeRandomF32(H, 703);
+	auto w2 = toHalfVec(makeRandomF32(N * H, 704));
+	auto b2 = makeRandomF32(N, 705);
+	writeBin(raw_dir / "x.bin", x);
+	writeBin(raw_dir / "w1.bin", w1);
+	writeBin(raw_dir / "b1.bin", b1);
+	writeBin(raw_dir / "w2.bin", w2);
+	writeBin(raw_dir / "b2.bin", b2);
+
+	auto h3_f32 = cpuLinearFp16Ref(x, w1, b1, M, H, K, /*apply_relu=*/true);
+	auto ref_y = cpuLinearFp16Ref(toHalfVec(h3_f32), w2, b2, M, N, H, /*apply_relu=*/false);
+
+	auto compile_and_run = [&](const std::string& tag, const std::string& extra_flags) -> std::vector<float> {
+		fs::path pkg_dir = base_dir / (tag + "_pkg");
+		fs::path ir_dir = base_dir / (tag + "_ir");
+		fs::path out_bin = base_dir / (tag + "_out.bin");
+		std::string compile_cmd =
+			"python3 \"" + (kw_root / "tools" / "kwc.py").string() + "\" "
+			"\"" + (kw_root / "examples" / "04_mlp_2layer_fp16_nk.mlir").string() + "\" "
+			"--weights-dir \"" + raw_dir.string() + "\" "
+			"--out-dir \"" + pkg_dir.string() + "\" "
+			"--dump-ir-dir \"" + ir_dir.string() + "\" " + extra_flags;
+		runShellOrThrow(compile_cmd);
+
+		std::string kw_ir = readText(ir_dir / "04_mlp_2layer_fp16_nk.kw.mlir");
+		if (extra_flags.find("--prepack") != std::string::npos) {
+			assertContains(kw_ir, "@w1_kn", tag + " kw.mlir");
+			assertContains(kw_ir, "@w2_kn", tag + " kw.mlir");
+			assertContains(kw_ir, "candidate = \"wmma_64_aligned\"", tag + " kw.mlir");
+		} else {
+			assertContains(kw_ir, "candidate = \"tiled\"", tag + " kw.mlir");
+		}
+
+		std::string run_cmd =
+			"\"" + (kw_root / "build" / "runtime" / "kw-run").string() + "\" "
+			"--model-dir \"" + pkg_dir.string() + "\" "
+			"--input \"" + (raw_dir / "x.bin").string() + "\" "
+			"--output \"" + out_bin.string() + "\" "
+			"--warmup 10 --iters 50";
+		runShellOrThrow(run_cmd);
+		return readBin<float>(out_bin, static_cast<size_t>(M) * N);
+	};
+
+	auto gpu_off = compile_and_run("prepack_off", "--no-prepack");
+	auto gpu_on = compile_and_run("prepack_on", "--prepack");
+
+	verifyF32("v2_2_mlp_prepack_off vs ref", gpu_off, ref_y, 2e-3f);
+	verifyF32("v2_2_mlp_prepack_on vs ref", gpu_on, ref_y, 2e-3f);
+	verifyF32("v2_2_mlp_on vs off cross", gpu_on, gpu_off, 2e-3f);
+}
+
+// V2.2 验证 2：奇数尾块 MLP（第 1 层 1.25M 自动预打包进 wmma_64_general，第 2 层 0.64M 自动跳过走 tiled）
+void runAutoPrepackOddMlpCase(const fs::path& kw_root) {
+	const int M = 37, K = 131, H = 259, N = 67;
+	fs::path base_dir = kw_root / "build" / "e2e" / "v2_2_auto_prepack_odd";
+	fs::path raw_dir = base_dir / "raw_fp16";
+	fs::create_directories(raw_dir);
+
+	auto x = toHalfVec(makeRandomF32(M * K, 801));
+	auto w1 = toHalfVec(makeRandomF32(H * K, 802));
+	auto b1 = makeRandomF32(H, 803);
+	auto w2 = toHalfVec(makeRandomF32(N * H, 804));
+	auto b2 = makeRandomF32(N, 805);
+	writeBin(raw_dir / "x.bin", x);
+	writeBin(raw_dir / "w1.bin", w1);
+	writeBin(raw_dir / "b1.bin", b1);
+	writeBin(raw_dir / "w2.bin", w2);
+	writeBin(raw_dir / "b2.bin", b2);
+
+	auto h3_f32 = cpuLinearFp16Ref(x, w1, b1, M, H, K, /*apply_relu=*/true);
+	auto ref_y = cpuLinearFp16Ref(toHalfVec(h3_f32), w2, b2, M, N, H, /*apply_relu=*/false);
+
+	fs::path pkg_dir = base_dir / "prepack_on_pkg";
+	fs::path ir_dir = base_dir / "prepack_on_ir";
+	fs::path out_bin = base_dir / "prepack_on_out.bin";
+
+	runShellOrThrow(
+		"python3 \"" + (kw_root / "tools" / "kwc.py").string() + "\" "
+		"\"" + (kw_root / "examples" / "06_mlp_2layer_odd_fp16_nk.mlir").string() + "\" "
+		"--weights-dir \"" + raw_dir.string() + "\" "
+		"--out-dir \"" + pkg_dir.string() + "\" "
+		"--dump-ir-dir \"" + ir_dir.string() + "\" --prepack");
+
+	// 校验同模型混合决策：第 1 层 @w1_kn + wmma_64_general，第 2 层保留 @w2 + tiled。
+	std::string kw_ir = readText(ir_dir / "06_mlp_2layer_odd_fp16_nk.kw.mlir");
+	assertContains(kw_ir, "@w1_kn", "odd_mlp kw.mlir");
+	assertContains(kw_ir, "candidate = \"wmma_64_general\"", "odd_mlp kw.mlir");
+	assertContains(kw_ir, "kw.weight @w2 :", "odd_mlp kw.mlir");
+	assertContains(kw_ir, "candidate = \"tiled\"", "odd_mlp kw.mlir");
+
+	runShellOrThrow(
+		"\"" + (kw_root / "build" / "runtime" / "kw-run").string() + "\" "
+		"--model-dir \"" + pkg_dir.string() + "\" "
+		"--input \"" + (raw_dir / "x.bin").string() + "\" "
+		"--output \"" + out_bin.string() + "\" "
+		"--warmup 10 --iters 50");
+
+	auto gpu_y = readBin<float>(out_bin, static_cast<size_t>(M) * N);
+	verifyF32("v2_2_odd_mlp_mixed vs ref", gpu_y, ref_y, 2e-3f);
+}
+
 }  // namespace
 
 int main() {
@@ -225,6 +348,8 @@ int main() {
 		fs::path kw_root(KW_ROOT_DIR);
 		runFp16MlpPairCase(kw_root);
 		runCastTerminalCases(kw_root);
+		runAutoPrepackMlpCase(kw_root);
+		runAutoPrepackOddMlpCase(kw_root);
 		std::printf("All KernelWeave V2.1 FP16 E2E GPU AOT tests passed!\n");
 		return 0;
 	} catch (const std::exception& ex) {
