@@ -66,6 +66,7 @@ int32_t kw_rt_bias_add(const KwTensorDesc* input, const KwTensorDesc* bias,
                        const KwTensorDesc* output, void* stream);
 int32_t kw_rt_relu(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_cast(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
+int32_t kw_rt_bias_relu(const KwTensorDesc* input, const KwTensorDesc* bias, const KwTensorDesc* output, void* stream);
 
 // 4. model.so 导出的统一推理入口签名（采用数组传参，后续多输入模型无需重编 kw-run）
 typedef int32_t (*KwModelForwardFn)(const KwTensorDesc* inputs, int32_t num_inputs,

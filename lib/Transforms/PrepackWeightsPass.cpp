@@ -45,21 +45,21 @@ struct PrepackWeightsPass
 	}
 
 	void runOnOperation() override {
-		ModuleOp module = getOperation();
-		MLIRContext *ctx = &getContext();
+		ModuleOp module = getOperation(); // 当前待优化的整个计算图模块
+		MLIRContext *ctx = &getContext(); // 用于后面创建新的类型，属性和操作
 
-		::kw::GemmDispatchConfig cfg;
+		::kw::GemmDispatchConfig cfg; // 本次优化使用的GEMM策略配置
 		cfg.min_wmma_work = minWmmaWork;
 		cfg.small_tile_dim_limit = smallTileDimLimit;
 
-		// 1. 预扫描顶层符号，建立 O(1) 权重查找表并记录全部已占用符号名（避免冲突，也避免 SymbolTable::insert 所有权断言）
-		llvm::DenseMap<StringRef, WeightOp> weightByName;
-		llvm::StringSet<> usedSymbols;
-		for (Operation &topOp : module.getBody()->getOperations()) {
-			if (auto symOp = llvm::dyn_cast<SymbolOpInterface>(&topOp))
+		// 1. 建立模块顶层权重查找表
+		llvm::DenseMap<StringRef, WeightOp> weightByName; 
+		llvm::StringSet<> usedSymbols; // 记录所有已经占用的符号名称，目的是为了后续创建新符号时防止命名冲突
+		for (Operation &topOp : module.getBody()->getOperations()) { // 遍历顶层所有的 Operation
+			if (auto symOp = llvm::dyn_cast<SymbolOpInterface>(&topOp)) 
 				usedSymbols.insert(symOp.getName());
 			if (auto wOp = llvm::dyn_cast<WeightOp>(&topOp))
-				weightByName[wOp.getSymName()] = wOp;
+				weightByName[wOp.getSymName()] = wOp; // 遍历完毕后，这里保存了对应的IR操作，后续可以按名读取属性
 		}
 
 		// 辅助函数：生成模块内唯一的新符号名（优先 <orig>_kn，冲突时追加序号）。
@@ -78,19 +78,20 @@ struct PrepackWeightsPass
 			}
 		};
 
-		// 2. 先收集全部 MatMulOp，避免边遍历边改写触发迭代器失效。
+		// 2. 收集全部 MatMulOp，目的是将遍历计算图与修改计算图两个过程分开，减少遍历过程中 IR 结构变化带来的处理难度
 		SmallVector<MatMulOp> matmuls;
-		module.walk([&](MatMulOp op) {
-			matmuls.push_back(op);
+		module.walk([&](MatMulOp op) { // 递归进入 module 内部，包括函数体
+			matmuls.push_back(op); // 只有找到 MatMul 时才会执行这个操作
 		});
 
-		// 同一份原 kw.weight 若被多个达标 MatMul 消费，复用同一个 @w_kn 顶层符号，不重复打包。
+		// 在整个 Module 内，同一份原 kw.weight 若被多个达标 MatMul 消费，复用同一个 @w_kn 顶层符号，不重复打包
 		llvm::DenseMap<Operation *, WeightOp> packedWeightMap;
-		// 在同一 Block 内，多个达标 MatMul 消费同一 @w_kn 时，复用同一条 kw.get_weight @w_kn。
-		llvm::DenseMap<std::pair<Block *, Operation *>, GetWeightOp> blockGetWeightCache;
-		// 记录被改写过的旧 kw.get_weight，改写全部结束后清理已无剩余使用者的死节点。
+		// 在同一 Block 内，多个达标 MatMul 消费同一 @w_kn 时，复用同一条 kw.get_weight @w_kn
+		llvm::DenseMap<std::pair<Block *, Operation *>, GetWeightOp> blockGetWeightCache; 
+		// 记录被改写过的旧 kw.get_weight，改写全部结束后清理已无剩余使用者的死节点
 		llvm::SmallPtrSet<Operation *, 8> touchedGetWeights;
 
+		// 逐个处理 MatMul
 		for (MatMulOp matmulOp : matmuls) {
 			// 仅自动优化 candidate == "auto" 的节点；用户显式指定 candidate="tiled" 时尊重手工设置。
 			if (matmulOp.getCandidate() != "auto")
@@ -99,11 +100,13 @@ struct PrepackWeightsPass
 				continue;
 
 			// 仅对来自顶层静态权重的 RHS 做编译期预打包；激活张量不在编译期可知。
+			// kw.matmul -> kw.get_weight @w1
 			auto origGetWeight = matmulOp.getRhs().getDefiningOp<GetWeightOp>();
 			if (!origGetWeight)
 				continue;
 
-			auto weightIt = weightByName.find(origGetWeight.getWeight());
+			// "w1" -> kw.weight @w1 : tensor<256x128xf16>
+			auto weightIt = weightByName.find(origGetWeight.getWeight()); // 按名查找对应的顶层权重声明
 			if (weightIt == weightByName.end())
 				continue;
 			WeightOp origWeight = weightIt->second;
@@ -115,18 +118,19 @@ struct PrepackWeightsPass
 			if (!weightTy || weightTy.getRank() != 2 || !weightTy.getElementType().isF16())
 				continue;
 
-			auto lhsTy = llvm::cast<RankedTensorType>(matmulOp.getLhs().getType());
-			auto resTy = llvm::cast<RankedTensorType>(matmulOp.getResult().getType());
+			// 提取 inputDtype M N K
+			auto lhsTy = llvm::cast<RankedTensorType>(matmulOp.getLhs().getType());// M K
+			auto resTy = llvm::cast<RankedTensorType>(matmulOp.getResult().getType());// N K
 			const KwDType inputDtype = lhsTy.getElementType().isF16() ? KW_F16 : KW_F32;
 			const int64_t M = resTy.getDimSize(0);
 			const int64_t N = resTy.getDimSize(1);
 			const int64_t K = lhsTy.getDimSize(1);
 
-			// 复用公共分发策略：只有重排成 KN 后确实能进 WMMA（如 >= min_wmma_work），才值得预打包。
+			// 调用公共分发策略：只有重排成 KN 后确实能进 WMMA（如 >= min_wmma_work），才值得预打包。
 			if (!::kw::shouldPrepackWeight(inputDtype, /*transpose_b=*/true, M, N, K, cfg))
 				continue;
 
-			// 3. 创建或复用顶层 KN 权重声明 @<name>_kn : tensor<K x N x f16>。
+			// 3. 创建或复用顶层 KN 权重声明 @<name>_kn : tensor<K x N x f16>
 			WeightOp packedWeight;
 			auto packedIt = packedWeightMap.find(origWeight.getOperation());
 			if (packedIt != packedWeightMap.end()) {
@@ -138,17 +142,19 @@ struct PrepackWeightsPass
 				StringRef origSource = origWeight.getSource().empty()
 					? origWeight.getSymName()
 					: origWeight.getSource();
-				auto packedTy = RankedTensorType::get({K, N}, weightTy.getElementType());
+				auto packedTy = RankedTensorType::get({K, N}, weightTy.getElementType()); // 创建新的权重类型
 
-				OpBuilder topBuilder(ctx);
-				topBuilder.setInsertionPointAfter(origWeight);
+				OpBuilder topBuilder(ctx); // MLIR 用于创建并插入 Operation 的工具
+				topBuilder.setInsertionPointAfter(origWeight); // 指定插入位置
 				packedWeight = topBuilder.create<WeightOp>(
 					origWeight.getLoc(), newName, packedTy, "KN", origSource, "transpose_2d");
-				packedWeightMap[origWeight.getOperation()] = packedWeight;
+				packedWeightMap[origWeight.getOperation()] = packedWeight; // 登记对应关系
 			}
 
-			// 4. 在当前 Block 内创建或复用 kw.get_weight @<name>_kn（插在原 get_weight 后保证支配关系）。
+			// 4. 在当前 Block 内创建或复用 kw.get_weight @<name>_kn : tensor<>（插在原 get_weight 后保证支配关系）
 			Block *block = matmulOp->getBlock();
+			// <当前 matmul 所在的 block，预打包权重 @ws_kn 对应的 Operation*>
+			// 这么做的目的是在 Block 范围内复用 GetWeightOp
 			std::pair<Block *, Operation *> cacheKey{block, packedWeight.getOperation()};
 			GetWeightOp newGetWeight;
 			auto getIt = blockGetWeightCache.find(cacheKey);
@@ -157,27 +163,28 @@ struct PrepackWeightsPass
 			} else {
 				OpBuilder fnBuilder(ctx);
 				if (origGetWeight->getBlock() == block) {
-					fnBuilder.setInsertionPointAfter(origGetWeight);
+					fnBuilder.setInsertionPointAfter(origGetWeight); // 插在原来的 get_weight 后面，遵循 SSA
 				} else {
 					fnBuilder.setInsertionPointToStart(block);
 				}
 				newGetWeight = fnBuilder.create<GetWeightOp>(
 					origGetWeight.getLoc(),
-					packedWeight.getValueType(),
-					FlatSymbolRefAttr::get(ctx, packedWeight.getSymName()));
-				blockGetWeightCache[cacheKey] = newGetWeight;
+					packedWeight.getValueType(), // 新操作产生的 SSA 值类型
+					FlatSymbolRefAttr::get(ctx, packedWeight.getSymName())); // 创建指向 @ws_kn 的符号引用属性
+				blockGetWeightCache[cacheKey] = newGetWeight; // 记录缓存
 			}
 
-			// 5. 仅局部改写当前达标 matmul 的 rhs 操作数与 transpose_b 属性，绝不全局替换原 %w。
-			matmulOp.getRhsMutable().assign(newGetWeight.getResult());
-			matmulOp.setTransposeB(false);
-			touchedGetWeights.insert(origGetWeight.getOperation());
+			// 5. 仅局部改写当前达标 matmul 的 rhs 操作数与 transpose_b 属性，绝不全局替换原 %w
+			matmulOp.getRhsMutable().assign(newGetWeight.getResult()); // 替换当前 matmul 的 rhs
+			matmulOp.setTransposeB(false); // 修改转置属性，改为 false
+			touchedGetWeights.insert(origGetWeight.getOperation()); // 登记可能失效的旧操作（用于判断是否可以进行死代码消除）
 		}
 
 		// 6. 清理已无剩余使用者的旧 kw.get_weight，使紧随其后的 --symbol-dce 能彻底删除废弃的原 kw.weight。
 		for (Operation *oldGet : touchedGetWeights) {
 			if (oldGet->use_empty())
-				oldGet->erase();
+				// 注意，这里仅删除了产生 SSA 值的操作，而没有删除模块顶层的声明，因此还需后续的 --canonicalize --symbol-dce
+				oldGet->erase(); 
 		}
 	}
 };

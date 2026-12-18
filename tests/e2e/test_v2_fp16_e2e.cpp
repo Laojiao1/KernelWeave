@@ -231,6 +231,22 @@ void assertContains(const std::string& haystack, const std::string& needle, cons
 	}
 }
 
+void assertNotContains(const std::string& haystack, const std::string& needle, const std::string& ctx) {
+	if (haystack.find(needle) != std::string::npos) {
+		throw std::runtime_error("Unexpected substring '" + needle + "' found in " + ctx);
+	}
+}
+
+size_t countSubstr(const std::string& haystack, const std::string& needle) {
+	size_t count = 0;
+	size_t pos = 0;
+	while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+		++count;
+		pos += needle.size();
+	}
+	return count;
+}
+
 // V2.2 验证 1：同一份 04_mlp_2layer_fp16_nk.mlir 与同一份原始权重，仅切换 --no-prepack vs --prepack
 void runAutoPrepackMlpCase(const fs::path& kw_root) {
 	const int M = 128, K = 128, H = 256, N = 64;
@@ -341,6 +357,78 @@ void runAutoPrepackOddMlpCase(const fs::path& kw_root) {
 	verifyF32("v2_2_odd_mlp_mixed vs ref", gpu_y, ref_y, 2e-3f);
 }
 
+// V2.3 验证：固定同一份 FP16 原始权重与 --prepack，仅切换 --no-fuse-bias-relu vs --fuse-bias-relu，
+// 核对 .kw_rt.mlir 中 alloc/dealloc 次数由 5 降为 4，并验证真卡输出逐位一致（max_abs_err == 0）。
+void runFuseBiasReluMlpCase(const fs::path& kw_root) {
+	const int M = 128, K = 128, H = 256, N = 64;
+	fs::path base_dir = kw_root / "build" / "e2e" / "v2_3_fuse_bias_relu_mlp";
+	fs::path raw_dir = base_dir / "raw_fp16";
+	fs::create_directories(raw_dir);
+
+	auto x = toHalfVec(makeRandomF32(M * K, 901));
+	auto w1 = toHalfVec(makeRandomF32(H * K, 902));
+	auto b1 = makeRandomF32(H, 903);
+	auto w2 = toHalfVec(makeRandomF32(N * H, 904));
+	auto b2 = makeRandomF32(N, 905);
+	writeBin(raw_dir / "x.bin", x);
+	writeBin(raw_dir / "w1.bin", w1);
+	writeBin(raw_dir / "b1.bin", b1);
+	writeBin(raw_dir / "w2.bin", w2);
+	writeBin(raw_dir / "b2.bin", b2);
+
+	auto h3_f32 = cpuLinearFp16Ref(x, w1, b1, M, H, K, /*apply_relu=*/true);
+	auto ref_y = cpuLinearFp16Ref(toHalfVec(h3_f32), w2, b2, M, N, H, /*apply_relu=*/false);
+
+	auto compile_and_run = [&](const std::string& tag, bool enable_fuse) -> std::vector<float> {
+		fs::path pkg_dir = base_dir / (tag + "_pkg");
+		fs::path ir_dir = base_dir / (tag + "_ir");
+		fs::path out_bin = base_dir / (tag + "_out.bin");
+		std::string fuse_flag = enable_fuse ? "--fuse-bias-relu" : "--no-fuse-bias-relu";
+		runShellOrThrow(
+			"python3 \"" + (kw_root / "tools" / "kwc.py").string() + "\" "
+			"\"" + (kw_root / "examples" / "04_mlp_2layer_fp16_nk.mlir").string() + "\" "
+			"--weights-dir \"" + raw_dir.string() + "\" "
+			"--out-dir \"" + pkg_dir.string() + "\" "
+			"--dump-ir-dir \"" + ir_dir.string() + "\" --prepack " + fuse_flag);
+
+		std::string rt_ir = readText(ir_dir / "04_mlp_2layer_fp16_nk.kw_rt.mlir");
+		const size_t n_alloc = countSubstr(rt_ir, "kw_rt.alloc");
+		const size_t n_dealloc = countSubstr(rt_ir, "kw_rt.dealloc");
+		if (enable_fuse) {
+			assertContains(rt_ir, "kw_rt.bias_relu", tag + " kw_rt.mlir");
+			assertContains(rt_ir, "kw_rt.cast", tag + " kw_rt.mlir");
+			assertNotContains(rt_ir, "kw_rt.relu", tag + " kw_rt.mlir");
+			if (n_alloc != 4 || n_dealloc != 4) {
+				throw std::runtime_error(tag + ": expected 4 alloc/dealloc, got " +
+					std::to_string(n_alloc) + "/" + std::to_string(n_dealloc));
+			}
+		} else {
+			assertContains(rt_ir, "kw_rt.bias_add", tag + " kw_rt.mlir");
+			assertContains(rt_ir, "kw_rt.relu", tag + " kw_rt.mlir");
+			assertNotContains(rt_ir, "kw_rt.bias_relu", tag + " kw_rt.mlir");
+			if (n_alloc != 5 || n_dealloc != 5) {
+				throw std::runtime_error(tag + ": expected 5 alloc/dealloc, got " +
+					std::to_string(n_alloc) + "/" + std::to_string(n_dealloc));
+			}
+		}
+
+		runShellOrThrow(
+			"\"" + (kw_root / "build" / "runtime" / "kw-run").string() + "\" "
+			"--model-dir \"" + pkg_dir.string() + "\" "
+			"--input \"" + (raw_dir / "x.bin").string() + "\" "
+			"--output \"" + out_bin.string() + "\" "
+			"--warmup 10 --iters 50");
+		return readBin<float>(out_bin, static_cast<size_t>(M) * N);
+	};
+
+	auto gpu_off = compile_and_run("fuse_off", false);
+	auto gpu_on = compile_and_run("fuse_on", true);
+
+	verifyF32("v2_3_mlp_fuse_on vs ref", gpu_on, ref_y, 2e-3f);
+	// 两组共用完全相同的预打包 WMMA GEMM 与严格等价的 FP32 融合公式，要求真卡输出逐位一致。
+	verifyF32("v2_3_mlp_fuse_on vs off", gpu_on, gpu_off, 0.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -350,7 +438,8 @@ int main() {
 		runCastTerminalCases(kw_root);
 		runAutoPrepackMlpCase(kw_root);
 		runAutoPrepackOddMlpCase(kw_root);
-		std::printf("All KernelWeave V2.1 FP16 E2E GPU AOT tests passed!\n");
+		runFuseBiasReluMlpCase(kw_root);
+		std::printf("All KernelWeave V2 FP16 E2E GPU AOT tests passed!\n");
 		return 0;
 	} catch (const std::exception& ex) {
 		std::cerr << "[test_v2_fp16_e2e] FATAL: " << ex.what() << "\n";

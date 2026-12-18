@@ -284,6 +284,61 @@ void run_cast_case(cudaStream_t stream) {
 	cudaFree(d_f32_copy);
 }
 
+void run_bias_relu_case(const char* name, int M, int N, cudaStream_t stream) {
+	const size_t total = static_cast<size_t>(M) * N;
+	std::vector<float> h_in(total), h_bias(N);
+	for (size_t i = 0; i < total; ++i)
+		h_in[i] = static_cast<float>((static_cast<int>(i % 29) - 14)) * 0.13f;
+	for (int j = 0; j < N; ++j)
+		h_bias[j] = static_cast<float>((j % 11) - 5) * 0.07f;
+
+	void *d_in = nullptr, *d_bias = nullptr, *d_tmp = nullptr;
+	void *d_unfused = nullptr, *d_fused = nullptr;
+	check_cuda(cudaMalloc(&d_in, total * sizeof(float)), "malloc br in");
+	check_cuda(cudaMalloc(&d_bias, static_cast<size_t>(N) * sizeof(float)), "malloc br bias");
+	check_cuda(cudaMalloc(&d_tmp, total * sizeof(float)), "malloc br tmp");
+	check_cuda(cudaMalloc(&d_unfused, total * sizeof(float)), "malloc br unfused");
+	check_cuda(cudaMalloc(&d_fused, total * sizeof(float)), "malloc br fused");
+	check_cuda(cudaMemcpyAsync(d_in, h_in.data(), total * sizeof(float),
+		cudaMemcpyHostToDevice, stream), "H2D br in");
+	check_cuda(cudaMemcpyAsync(d_bias, h_bias.data(), static_cast<size_t>(N) * sizeof(float),
+		cudaMemcpyHostToDevice, stream), "H2D br bias");
+
+	KwTensorDesc desc_in = make_2d_f32(d_in, M, N);
+	KwTensorDesc desc_bias = make_1d_f32(d_bias, N);
+	KwTensorDesc desc_tmp = make_2d_f32(d_tmp, M, N);
+	KwTensorDesc desc_unfused = make_2d_f32(d_unfused, M, N);
+	KwTensorDesc desc_fused = make_2d_f32(d_fused, M, N);
+
+	// 分别跑拆分链路（bias_add + relu）与融合内核（bias_relu）
+	check_ok(kw_rt_bias_add(&desc_in, &desc_bias, &desc_tmp, stream), "br unfused bias_add");
+	check_ok(kw_rt_relu(&desc_tmp, &desc_unfused, stream), "br unfused relu");
+	check_ok(kw_rt_bias_relu(&desc_in, &desc_bias, &desc_fused, stream), "br fused bias_relu");
+
+	std::vector<float> h_unfused(total), h_fused(total);
+	check_cuda(cudaMemcpyAsync(h_unfused.data(), d_unfused, total * sizeof(float),
+		cudaMemcpyDeviceToHost, stream), "D2H br unfused");
+	check_cuda(cudaMemcpyAsync(h_fused.data(), d_fused, total * sizeof(float),
+		cudaMemcpyDeviceToHost, stream), "D2H br fused");
+	check_cuda(cudaStreamSynchronize(stream), "sync br");
+
+	for (size_t i = 0; i < total; ++i) {
+		if (!std::isfinite(h_fused[i]) || !std::isfinite(h_unfused[i]) ||
+			h_fused[i] != h_unfused[i]) {
+			std::fprintf(stderr, "FAIL: %s mismatch at %zu (fused=%f, unfused=%f)\n",
+				name, i, h_fused[i], h_unfused[i]);
+			std::exit(1);
+		}
+	}
+	std::printf("[PASS] %-28s (%dx%d fused vs unfused bit-exact)\n", name, M, N);
+
+	cudaFree(d_in);
+	cudaFree(d_bias);
+	cudaFree(d_tmp);
+	cudaFree(d_unfused);
+	cudaFree(d_fused);
+}
+
 }  // namespace
 
 int main() {
@@ -305,6 +360,8 @@ int main() {
 	// 编译期选中 WMMA_64_ALIGNED，但运行期输出偏移 16B（非 32B 对齐）-> 应安全降级 wmma_64_general
 	run_fp16_gemm_case("fp16_unaligned_out_downgrade", 128, 256, 128, false, KW_GEMM_WMMA_64_ALIGNED, 0, 16, stream);
 	run_cast_case(stream);
+	run_bias_relu_case("bias_relu_aligned_fp32", 128, 256, stream);
+	run_bias_relu_case("bias_relu_odd_tail_fp32", 37, 259, stream);
 
 	check_cuda(cudaStreamDestroy(stream), "destroy stream");
 	std::printf("All KernelWeave CUDA Runtime unit tests passed!\n");

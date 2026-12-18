@@ -155,8 +155,8 @@ def pack_weights(
 	out_dir: pathlib.Path,
 ) -> Tuple[List[Dict[str, Any]], int]:
 	"""按 256B 对齐打包所有存活权重至 weights.bin，并返回写入 weights.json 的条目列表。"""
-	blob = bytearray()
-	manifest_entries = []
+	blob = bytearray() # 依次存放所有权重的实际二进制数据
+	manifest_entries = [] # 记录每份权重的位置，长度和类型等信息，后续写入 weights.json
 
 	for idx, w in enumerate(weights_meta):
 		shape = w["shape"]
@@ -166,6 +166,7 @@ def pack_weights(
 		expected_nbytes = n_elems * elem_bytes
 		transform = w["transform"]
 
+		# 读取原始文件 
 		if weights_dir is not None:
 			src_path = weights_dir / f"{w['source']}.bin"
 			if not src_path.is_file():
@@ -191,13 +192,13 @@ def pack_weights(
 		elif transform == "transpose_2d":
 			if len(shape) != 2:
 				raise ValueError(f"transform='transpose_2d' requires 2D weight, got {shape}")
-			# 编译期 IR 中记录的是转置后的目标 shape [K, N]，源文件布局为转置前的 [N, K]。
+			# 注意这里的传参：编译期 IR 中记录的是转置后的目标 shape [K, N]，源文件布局为转置前的 [N, K]
 			dst_rows, dst_cols = shape[0], shape[1]
 			packed_bytes = transpose_2d_bytes(raw, dst_cols, dst_rows, elem_bytes)
 		else:
 			raise ValueError(f"Unsupported weight transform '{transform}' on @{w['name']}")
 
-		aligned_offset = align_up(len(blob), WEIGHT_ALIGN_BYTES)
+		aligned_offset = align_up(len(blob), WEIGHT_ALIGN_BYTES) # 256 对齐
 		if aligned_offset > len(blob):
 			blob.extend(b"\x00" * (aligned_offset - len(blob)))
 
@@ -210,7 +211,7 @@ def pack_weights(
 			"offset": aligned_offset,
 			"nbytes": expected_nbytes,
 		})
-
+	# 将所有权重依次写入同一个二进制文件，此时文件中已经没有了 source 和 transform
 	(out_dir / "weights.bin").write_bytes(bytes(blob))
 	return manifest_entries, len(blob)
 
@@ -258,6 +259,11 @@ def main() -> int:
 	parser.add_argument("--verbose", action="store_true", help="Print executed toolchain commands")
 	parser.add_argument("--prepack", dest="prepack", action="store_true", help="Enable compile-time FP16 weight prepacking (--kw-prepack-weights)")
 	parser.add_argument("--no-prepack", dest="prepack", action="store_false", help="Disable compile-time FP16 weight prepacking (default)")
+	parser.add_argument("--fuse-bias-relu", dest="fuse_bias_relu", action="store_true",
+		help="Enable BiasAdd+ReLU graph fusion (--kw-fuse-bias-relu)")
+	parser.add_argument("--no-fuse-bias-relu", dest="fuse_bias_relu", action="store_false",
+		help="Disable BiasAdd+ReLU graph fusion (default)")
+	parser.set_defaults(fuse_bias_relu=False)
 	parser.set_defaults(prepack=False)
 	parser.add_argument("--dump-ir-dir", type=pathlib.Path, default=None, help="Dump exact pipeline .kw.mlir/.kw_rt.mlir/.ll into this directory")
 	args = parser.parse_args()
@@ -302,7 +308,7 @@ def main() -> int:
 	if policy_opts:
 		dispatch_flag = f"--kw-dispatch-gemm={' '.join(policy_opts)}"
 
-	# 第 1 步：图校验 -> 规范化/CSE -> [可选预打包 -> 规范化 -> 死符号清理] -> 候选分发。
+	# 第 1 步：图校验 -> 规范化/CSE -> [可选预打包 -> 规范化 -> 死符号清理] -> [可选融合] -> 候选分发。
 	mid_passes = ["--kw-verify-graph", "--canonicalize", "--cse"]
 	if args.prepack:
 		prepack_flag = "--kw-prepack-weights"
@@ -311,6 +317,8 @@ def main() -> int:
 		mid_passes.extend([prepack_flag, "--canonicalize", "--symbol-dce"])
 	else:
 		mid_passes.append("--symbol-dce")
+	if args.fuse_bias_relu:
+		mid_passes.append("--kw-fuse-bias-relu")
 	mid_passes.append(dispatch_flag)
 
 	run_cmd(

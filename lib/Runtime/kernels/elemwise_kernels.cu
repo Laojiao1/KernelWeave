@@ -42,6 +42,18 @@ __global__ void cast_f16_to_f32_kernel(const half* __restrict__ input, float* __
 	}
 }
 
+__global__ void bias_relu_fp32_kernel(const float* __restrict__ input, const float* __restrict__ bias,
+    float* __restrict__ output, int M, int N) {
+        const int64_t total = static_cast<int64_t>(M) * N;
+        const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx < total) {
+            // 沿用 bias_add + relu 的计算表达式，保证正常有限输入下融合前后逐位一致，同时将中间结果 v 留在线程寄存器内，省一次全局显存读写
+            const int col = static_cast<int>(idx % N);
+            const float v = input[idx] + bias[col];
+            output[idx] = v > 0.0f ? v : 0.0f;
+        }
+    }
+
 }  // namespace
 
 cudaError_t launch_bias_add_fp32(const float* input, const float* bias, float* output,
@@ -82,5 +94,14 @@ cudaError_t launch_cast(const void* input, void* output, KwDType src_dtype, KwDT
 	}
 	return cudaErrorInvalidValue;
 }
+
+cudaError_t launch_bias_relu_fp32(const float* input, const float* bias, float* output, 
+    int M, int N, cudaStream_t stream) {
+        const int64_t total = static_cast<int64_t>(M) * N;
+        if (total == 0) return cudaSuccess;
+        const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
+        bias_relu_fp32_kernel<<<blocks, kThreads, 0, stream>>>(input, bias, output, M, N);
+        return cudaGetLastError();
+    }
 
 }  // namespace kw::runtime

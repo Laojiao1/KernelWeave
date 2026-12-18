@@ -174,4 +174,26 @@ int32_t kw_rt_cast(const KwTensorDesc* input, const KwTensorDesc* output, void* 
 		"launch_cast");
 }
 
+int32_t kw_rt_bias_relu(const KwTensorDesc* input, const KwTensorDesc* bias, const KwTensorDesc* output, void* stream) {
+    if (!is_contiguous(input) || !is_contiguous(bias) || !is_contiguous(output)) {
+		return KW_ERR_INVALID_ARG;
+	}
+	if (input->rank != 2 || bias->rank != 1 || output->rank != 2) return KW_ERR_INVALID_ARG;
+	if (input->sizes[0] != output->sizes[0] || input->sizes[1] != output->sizes[1] || bias->sizes[0] != input->sizes[1]) {
+		return KW_ERR_INVALID_ARG;
+	}
+	if (input->dtype != KW_F32 || bias->dtype != KW_F32 || output->dtype != KW_F32) {
+		return KW_ERR_UNSUPPORTED;
+	}
+
+	return check_cuda(
+		kw::runtime::launch_bias_relu_fp32(
+			static_cast<const float*>(input->data),
+			static_cast<const float*>(bias->data),
+			static_cast<float*>(output->data),
+			static_cast<int>(input->sizes[0]), static_cast<int>(input->sizes[1]),
+			static_cast<cudaStream_t>(stream)),
+		"launch_bias_relu_fp32");
+}
+
 }  // extern "C"

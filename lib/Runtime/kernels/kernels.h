@@ -26,6 +26,9 @@ cudaError_t launch_cast(const void* input, void* output,
     KwDType src_dtype, KwDType dst_dtype,
     int64_t total_elems, cudaStream_t stream);
 
+cudaError_t launch_bias_relu_fp32(const float* input, const float* bias, float* output, 
+    int M, int N, cudaStream_t stream);
+
 }  // namespace kw::runtime
 
 #endif  // KERNELWEAVE_RUNTIME_KERNELS_H

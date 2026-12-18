@@ -103,6 +103,7 @@ target_link_libraries(KWRTDialect PUBLIC
 add_library(KWTransforms STATIC
 	lib/Transforms/VerifyGraphPass.cpp
 	lib/Transforms/PrepackWeightsPass.cpp
+	lib/Transforms/FuseBiasReluPass.cpp
 	lib/Transforms/DispatchGemmPass.cpp
 	lib/Transforms/LowerKWToKWRTPass.cpp
 	lib/Transforms/LowerKWRTToLLVMPass.cpp

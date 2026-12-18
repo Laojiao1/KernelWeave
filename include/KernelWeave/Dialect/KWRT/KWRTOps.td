@@ -93,4 +93,19 @@ def KWRT_CastOp : KWRT_Op<"cast"> {
 		"`(` type($input) `,` type($dst) `,` type($stream) `)`";
 }
 
+// 8. DPS 风格融合偏置加法与 ReLU：直接写入 dst 缓冲，无 SSA 返回值（对应 kw_rt_bias_relu）。
+// 注意：向 dst 显存写入具有副作用，严禁标注 Pure。
+def KWRT_BiasReluOp : KWRT_Op<"bias_relu"> {
+	let summary = "Launch fused runtime bias_relu kernel writing into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$input,
+		KWRT_BufferType:$bias,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream
+	);
+	let assemblyFormat =
+		"$input `,` $bias `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($input) `,` type($bias) `,` type($dst) `,` type($stream) `)`";
+}
+
 #endif // KERNELWEAVE_DIALECT_KWRT_KWRTOPS_TD

@@ -5,6 +5,7 @@ namespace mlir::kw {
 
 void registerVerifyGraphPass();
 void registerPrepackWeightsPass();
+void registerFuseBiasReluPass();
 void registerDispatchGemmPass();
 void registerLowerKWToKWRTPass();
 void registerLowerKWRTToLLVMPass();

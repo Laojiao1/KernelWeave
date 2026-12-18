@@ -100,4 +100,17 @@ def KW_CastOp : KW_Op<"cast", [Pure]> {
 	let hasCanonicalizer = 1;
 }
 
+// 8. 融合按列偏置加法与 ReLU：output[m, n] = max(input[m, n] + bias[n], 0)
+// 图层仍为纯值语义（返回新 Tensor），因此标注 Pure，方便后续 CSE/DCE 自动工作
+def KW_BiasReluOp : KW_Op<"bias_relu", [Pure]> {
+	let summary = "Fused column bias addition and elementwise ReLU";
+	let arguments = (ins
+		KW_Tensor:$input,
+		KW_Tensor:$bias
+	);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat = "$input `,` $bias attr-dict `:` `(` type($input) `,` type($bias) `)` `->` type($result)";
+	let hasVerifier = 1;
+}
+
 #endif // KERNELWEAVE_DIALECT_KW_KWOPS_TD

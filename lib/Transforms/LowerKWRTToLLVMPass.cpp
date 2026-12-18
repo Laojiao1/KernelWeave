@@ -476,6 +476,40 @@ struct RTCastLowering : public OpConversionPattern<kw_rt::CastOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
+// 11. kw_rt.bias_relu -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_bias_relu
+struct RTBiasReluLowering : public OpConversionPattern<kw_rt::BiasReluOp> {
+	RTBiasReluLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::BiasReluOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		Location loc = op.getLoc();
+		ModuleOp module = op->getParentOfType<ModuleOp>();
+		auto ptrTy = LLVM::LLVMPointerType::get(getContext());
+		auto i32Ty = rewriter.getI32Type();
+
+		auto inTy = llvm::cast<kw_rt::BufferType>(op.getInput().getType()).getTensorType();
+		auto biasTy = llvm::cast<kw_rt::BufferType>(op.getBias().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+
+		Value descIn = emitTensorDescOnStack(rewriter, loc, adaptor.getInput(), inTy);
+		Value descBias = emitTensorDescOnStack(rewriter, loc, adaptor.getBias(), biasTy);
+		Value descDst = emitTensorDescOnStack(rewriter, loc, adaptor.getDst(), dstTy);
+
+		LLVM::LLVMFuncOp callee = getOrDeclareExternFunc(
+			module, rewriter, loc, "kw_rt_bias_relu", i32Ty, {ptrTy, ptrTy, ptrTy, ptrTy});
+		auto call = rewriter.create<LLVM::CallOp>(
+			loc, callee, ValueRange{descIn, descBias, descDst, adaptor.getStream()});
+		accumulateStatus(rewriter, loc, statusSlots, op, call.getResult());
+
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
 // 生成 model.so 对外唯一导出的 C 入口：
 //   int32_t kw_model_forward(const KwTensorDesc* inputs, int32_t num_inputs,
 //                            const KwTensorDesc* outputs, int32_t num_outputs,
@@ -585,7 +619,7 @@ struct LowerKWRTToLLVMPass
 		patterns.add<ArithConstantLowering>(typeConverter, ctx); // arith.constant -> LLVM::ConstantOp
 		patterns.add<ReturnToLLVMLowering, 
 			RTGetWeightLowering, RTAllocLowering,RTDeallocLowering, 
-			RTGemmLowering, RTBiasAddLowering, RTReluLowering, RTCastLowering
+			RTGemmLowering, RTBiasAddLowering, RTReluLowering, RTCastLowering, RTBiasReluLowering
 			>(typeConverter, ctx, statusSlots);
 
 		// 跑全量转换 applyFullConversion，失败就标记 Pass 失败并提前返回

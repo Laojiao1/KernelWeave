@@ -64,3 +64,14 @@ module {
 		return %y : tensor<4x8xf32>
 	}
 }
+
+// -----
+
+// 负例 7：bias_relu 偏置长度与输入列数不匹配
+module {
+	func.func @bias_relu_len_mismatch(%x: tensor<4x8xf32>, %b: tensor<6xf32>) -> tensor<4x8xf32> {
+		// expected-error @+1 {{bias length 6 does not match input columns 8}}
+		%y = kw.bias_relu %x, %b : (tensor<4x8xf32>, tensor<6xf32>) -> tensor<4x8xf32>
+		return %y : tensor<4x8xf32>
+	}
+}

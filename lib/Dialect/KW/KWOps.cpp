@@ -57,7 +57,8 @@ struct CancelIdentityCastPattern : public OpRewritePattern<CastOp> {
 // ---------------------------------------------------------------------------
 
 bool WeightOp::canDiscardOnUseEmpty() {
-	// 模型内部权重若已无任何 kw.get_weight 引用，允许 --symbol-dce 自动清理。
+	// 模型内部权重 kw.weight 若已无任何 kw.get_weight 符号引用，允许 --symbol-dce 自动清理权重声明
+	// （SSA 使用关系决定读旧读取操作能否删除，符号引用关系决定旧权重声明能否删除）
 	return true;
 }
 
@@ -230,6 +231,26 @@ LogicalResult CastOp::verify() {
 void CastOp::getCanonicalizationPatterns(RewritePatternSet &results,
 	MLIRContext *context) {
 	results.add<CancelIdentityCastPattern>(context);
+}
+
+// ---------------------------------------------------------------------------
+// BiasReluOp
+// ---------------------------------------------------------------------------
+LogicalResult BiasReluOp::verify() {
+	auto inType = llvm::cast<RankedTensorType>(getInput().getType());
+	auto biasType = llvm::cast<RankedTensorType>(getBias().getType());
+	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
+	if(!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(biasType) || !isStaticPositiveTensor(resType)) 
+		return emitOpError("operands and result must have static positive dimensions");
+	if(inType.getRank() != 2 || biasType.getRank() != 1 || resType.getRank() != 2) 
+		return emitOpError("expected 2D input, 1D bias, and 2D result");
+	if (inType != resType)
+		return emitOpError("result type must match input type");
+	if (biasType.getElementType() != inType.getElementType())
+		return emitOpError("bias element type must match input element type");
+	if (biasType.getDimSize(0) != inType.getDimSize(1))
+		return emitOpError("bias length ") << biasType.getDimSize(0) << " does not match input columns " << inType.getDimSize(1);
+	return success();
 }
 
 } // namespace mlir::kw
