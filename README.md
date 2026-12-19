@@ -58,14 +58,15 @@ KernelWeave/
 │   ├── Dialect/                     # kw / kw_rt 方言实现
 │   ├── Transforms/                  # 图校验、分发、预打包、融合与降级 Pass
 │   └── Runtime/                     # libkernelweave_cuda_rt.so 与裸指针 CUDA kernels
-├── tools/                           # kw-opt、kwc.py 离线编译驱动、纯 C++ kw-run 执行器
+├── frontend/                        # 轻量 torch.fx 前端导出器（export_fx.py）
+├── tools/                           # kw-opt、kwc.py 离线编译驱动、纯 C++ kw-run 执行器、kw_py_runner.py Python ctypes 零拷贝执行器
 ├── examples/                        # 静态计算图样例（FP32/FP16 Linear 与两层 MLP）
 ├── test/                            # MLIR lit + FileCheck 回归测试
 ├── tests/
 │   ├── runtime/                     # 独立纯 C++ GPU 运行库单测（test_cuda_rt）
-│   └── e2e/                         # 端到端 AOT GPU 闭环对拍测试（test_v1_e2e / test_v2_fp16_e2e）
+│   └── e2e/                         # 端到端 AOT GPU 闭环对拍测试（test_v1_e2e / test_v2_fp16_e2e / test_v2_5_fx_e2e.py）
 ├── scripts/                         # 环境隔离与一键构建验收脚本
-└── experiments/                     # 立项预打包 A/B 实验与实测原始数据
+└── experiments/                     # 立项预打包 A/B 与 V2.4 四组消融脚本（结果目录 results/ 本地生成不入库）
 ```
 
 ## 4. 前置立项实验摘要（RTX 5060 `sm_120` 实测）
@@ -110,16 +111,20 @@ python3 tools/kwc.py examples/04_mlp_2layer_fp16_nk.mlir --prepack --fuse-bias-r
 # 运行 V2.4 四组控制变量消融（无 Profiling 独立计时）与 nsys / cuobjdump 硬件归因
 python3 experiments/01_v2_ablation/run_ablation.py
 bash experiments/01_v2_ablation/profile_nsys_ncu.sh
+
+# 运行 V2.5 PyTorch torch.fx 前端导出 + Python ctypes 零拷贝双参考对拍（Conda triton 环境）
+/home/laojiao/miniconda3/envs/triton/bin/python tests/e2e/test_v2_5_fx_e2e.py
 ```
 
-当前实测通过内容（RTX 5060 `sm_120`，截至 V2.4）：
+当前实测通过内容（RTX 5060 `sm_120`，截至 V2.5）：
 - `build/compiler/bin/kw-opt`（`kw` / `kw_rt` 双层方言，含显式 `kw.cast`/`kw_rt.cast`、1D～4D ABI 校验、恒等返回异步 D2D 拷贝、`--kw-prepack-weights` 编译期权重预打包、`--kw-fuse-bias-relu` 独立算子融合与共享策略分发）编译通过，`check-kw` 15/15 `lit` + `FileCheck` 测试全部通过。
 - `build/runtime/libkernelweave_cuda_rt.so` 编译通过，`test_cuda_rt` 13/13 组独立 GPU 单测通过（覆盖 FP32 tiled、FP16 tiled、WMMA 64/128-tile aligned & general、输入未 16B 对齐回退 `tiled`、输出未 32B 对齐降级 `general`、`cast` 与对齐/奇数尾块 `bias_relu` 融合逐位一致校验）。
 - 端到端 AOT 闭环验证全部通过（`test_v1_e2e` 3/3 + `test_v2_fp16_e2e` 11/11 + `test_kwc_seed_stability` 通过；每组均经 `kwc.py` 编译产出 `model.so` + 256B 对齐 `weights.bin/json`，再拉起全新纯 C++ `kw-run` 进程在真卡运行，并与独立 CPU `double` 参考逐元素对拍）。
+- `frontend/export_fx.py` + `tools/kw_py_runner.py` 端到端闭环通过：`fp16_mlp` 双参考对拍（严格精度对齐 `1.897e-6`、原生 `nn.Module` `4.808e-5`）且 Python `ctypes` 与纯 C++ `kw-run` 输出逐字节一致（`0.000e+00`）；奇数尾块混合决策 MLP（Ref1 `3.695e-6` / Ref2 `4.234e-5`）、FP32 自定义 MLP（`1.043e-7`）、无偏置 Linear、末层 `Linear+ReLU`（`alloc=1`）及 6 项前后端非法输入/算子拦截全通过。
 
 ### V2.4 四组控制变量消融实测摘要（关闭 Profiling，多轮中位数）
 
-在纯 C++ `kw-run` 中使用同源原始权重（A 组 FP32；B/C/D 组由同一份 FP32 派生 FP16，Bias 保持 FP32），原始 CSV 见 `experiments/01_v2_ablation/results/ablation_latency.csv`，硬件证据见 `experiments/01_v2_ablation/results/nsys/` 与 `resource_usage_sm120.txt`：
+在纯 C++ `kw-run` 中使用同源原始权重（A 组 FP32；B/C/D 组由同一份 FP32 派生 FP16，Bias 保持 FP32），本地运行脚本后生成的原始 CSV 与硬件证据位于 `experiments/01_v2_ablation/results/`（已在 `.gitignore` 中忽略不入库）：
 
 | 模型 | A（FP32 基线） | B（FP16 无预打包） | C（FP16 预打包） | D（FP16 预打包+融合） | 预打包收益 B→C | 融合收益 C→D | 整体收益 A→D |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -145,7 +150,7 @@ bash experiments/01_v2_ablation/profile_nsys_ncu.sh
 - [x] V2.2：编译期权重预打包优化 Pass（`--kw-prepack-weights`）、共享权重局部改写、阈值覆盖与同模型混合决策验证通过
 - [x] V2.3：独立 Bias-ReLU 算子融合 Pass（`--kw-fuse-bias-relu`）、`kw.bias_relu`/`kw_rt.bias_relu`、融合 CUDA Kernel 与真卡逐位一致对拍通过
 - [x] V2.4：A/B/C/D 四组控制变量消融实验（无 Profiling 多轮中位数）与 `nsys`/`cuobjdump` 硬件归因完成
-- [ ] V2.5：轻量 `torch.fx` 前端导出与 Python `ctypes` 零拷贝双参考对拍
+- [x] V2.5：轻量 `torch.fx` 前端导出与 Python `ctypes` 零拷贝双参考对拍全通过（双参考 + Python/C++ 逐字节交叉对拍 + 6 项负例保护）
 - [ ] V3+：增量扩展 `Softmax` 验证可扩展性、静态显存规划与复用 Pass、成本模型改进与 ONNX/量化方向探索
 
-当前状态：V1 全链路与 V2.1～V2.4（FP16 WMMA、权重预打包、Bias-ReLU 融合与四组控制变量硬件归因）已完成并通过验证，下一阶段将推进 V2.5 轻量 `torch.fx` 前端与 Python 零拷贝对拍。
+当前状态：V1 全链路与 V2 全阶段（V2.1～V2.5：FP16 WMMA、权重预打包、Bias-ReLU 融合、四组控制变量硬件归因及 `torch.fx` 前端零拷贝对拍）均已在 RTX 5060 `sm_120` 上完成并通过验证；下一阶段将进入 V3（增量 `Softmax`、静态显存规划与复用、成本模型改进及可选 ONNX 前端）。
