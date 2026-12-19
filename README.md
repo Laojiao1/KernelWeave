@@ -104,26 +104,35 @@ bash scripts/02_build_and_check.sh
 # 从原始 NK 布局静态图出发，开启 --prepack 与 --fuse-bias-relu 由编译器自动完成权重预打包、Bias-ReLU 融合与 WMMA 分发
 python3 tools/kwc.py examples/04_mlp_2layer_fp16_nk.mlir --prepack --fuse-bias-relu --init-seed 42 --out-dir build/demo_mlp_fp16
 
-# 零 Python / 零 MLIR 的纯 C++ 进程动态加载 model.so 并在 GPU 上执行与计时
-./build/runtime/kw-run --model-dir build/demo_mlp_fp16 --warmup 10 --iters 50
+# 零 Python / 零 MLIR 的纯 C++ 进程动态加载 model.so 并在 GPU 上执行与多轮统计计时
+./build/runtime/kw-run --model-dir build/demo_mlp_fp16 --warmup 50 --iters 200 --rounds 7
+
+# 运行 V2.4 四组控制变量消融（无 Profiling 独立计时）与 nsys / cuobjdump 硬件归因
+python3 experiments/01_v2_ablation/run_ablation.py
+bash experiments/01_v2_ablation/profile_nsys_ncu.sh
 ```
 
-当前实测通过内容（RTX 5060 `sm_120`，截至 V2.3）：
+当前实测通过内容（RTX 5060 `sm_120`，截至 V2.4）：
 - `build/compiler/bin/kw-opt`（`kw` / `kw_rt` 双层方言，含显式 `kw.cast`/`kw_rt.cast`、1D～4D ABI 校验、恒等返回异步 D2D 拷贝、`--kw-prepack-weights` 编译期权重预打包、`--kw-fuse-bias-relu` 独立算子融合与共享策略分发）编译通过，`check-kw` 15/15 `lit` + `FileCheck` 测试全部通过。
 - `build/runtime/libkernelweave_cuda_rt.so` 编译通过，`test_cuda_rt` 13/13 组独立 GPU 单测通过（覆盖 FP32 tiled、FP16 tiled、WMMA 64/128-tile aligned & general、输入未 16B 对齐回退 `tiled`、输出未 32B 对齐降级 `general`、`cast` 与对齐/奇数尾块 `bias_relu` 融合逐位一致校验）。
-- 端到端 AOT 闭环验证全部通过（`test_v1_e2e` 3/3 + `test_v2_fp16_e2e` 11/11 + `test_kwc_seed_stability` 通过；每组均经 `kwc.py` 编译产出 `model.so` + 256B 对齐 `weights.bin/json`，再拉起全新纯 C++ `kw-run` 进程在真卡运行，并与独立 CPU `double` 参考逐元素对拍）：
+- 端到端 AOT 闭环验证全部通过（`test_v1_e2e` 3/3 + `test_v2_fp16_e2e` 11/11 + `test_kwc_seed_stability` 通过；每组均经 `kwc.py` 编译产出 `model.so` + 256B 对齐 `weights.bin/json`，再拉起全新纯 C++ `kw-run` 进程在真卡运行，并与独立 CPU `double` 参考逐元素对拍）。
 
-| 用例 | 模型结构、精度与编译期决策 | `weights.bin` | 最大绝对误差（vs CPU `double`） |
-| --- | --- | ---: | ---: |
-| `01_single_linear_fp32` | FP32 Linear `128x128 -> 256` (`tiled`) | 132,096 B | `1.669e-6` |
-| `02_mlp_2layer_fp32` | FP32 MLP `128x128 -> 256 -> 64` (`tiled`) | 197,888 B | `5.722e-6` |
-| `03_mlp_2layer_odd_fp32` | FP32 奇数尾块 MLP `37x131 -> 259 -> 67` (`tiled`) | 207,116 B | `4.292e-6` |
-| `04_mlp_2layer_fp16_nk` (`--no-prepack`) | FP16 MLP `128x128 -> 256 -> 64` (`tiled` + `tiled`) | 99,584 B | `3.048e-5` |
-| `04_mlp_2layer_fp16_nk` (`--prepack`) | FP16 MLP 自动预排 KN（`wmma_64_aligned` + `wmma_64_aligned`） | 99,584 B | `1.194e-4` |
-| `04_mlp_2layer_fp16_nk` (`--prepack --fuse-bias-relu`) | FP16 MLP 自动预排 KN + 第 1 层 `Bias-ReLU` 融合（`alloc/dealloc` 5→4，vs 未融合 `0.000e+00` 逐位一致） | 99,584 B | `6.089e-5` |
-| `06_mlp_2layer_odd_fp16_nk` (`--prepack`) | FP16 奇数 MLP 同模型混合决策（第 1 层 `wmma_64_general`，第 2 层 `<1M` 保持 `tiled`） | 104,460 B | `6.047e-5` |
+### V2.4 四组控制变量消融实测摘要（关闭 Profiling，多轮中位数）
 
-（注：短轮次回归测试耗时受小矩阵频率抖动影响，正式端到端性能与 `nsys`/`ncu` 消融结论将在 V2.4 统一采集归档。）
+在纯 C++ `kw-run` 中使用同源原始权重（A 组 FP32；B/C/D 组由同一份 FP32 派生 FP16，Bias 保持 FP32），原始 CSV 见 `experiments/01_v2_ablation/results/ablation_latency.csv`，硬件证据见 `experiments/01_v2_ablation/results/nsys/` 与 `resource_usage_sm120.txt`：
+
+| 模型 | A（FP32 基线） | B（FP16 无预打包） | C（FP16 预打包） | D（FP16 预打包+融合） | 预打包收益 B→C | 融合收益 C→D | 整体收益 A→D |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mlp_small`（`128x128->256->64`） | 0.0550 ms | 0.0692 ms | 0.0628 ms | 0.0393 ms | 1.10x | 1.60x | 1.40x |
+| `mlp_odd`（`37x131->259->67`） | 0.0505 ms | 0.0717 ms | 0.0760 ms | 0.0657 ms | 0.94x | 1.16x | 0.77x |
+| `mlp_512`（`512x512->512->512`） | 0.5097 ms | 0.5135 ms | 0.0725 ms | 0.0635 ms | **7.08x** | **1.14x** | **8.03x** |
+| `linear_2048`（`2048^3+Bias+ReLU`） | 15.2866 ms | 15.1300 ms | 0.7084 ms | 0.6685 ms | **21.36x** | **1.06x** | **22.87x** |
+
+四点核心归因结论：
+1. **编译期权重预打包有效**：`nsys` 实证中大矩阵由 `tiled_transpose_b` 切换至 WMMA（`mlp_512` 纯 GEMM `235.2 -> 13.42 us`，`linear_2048` 纯 GEMM `15.32 -> 0.534 ms`），带动整图分别提速 **7.08x** 与 **21.36x**。
+2. **Bias-ReLU 融合有效**：全部 4 个模型 C vs D 真卡输出逐字节一致（`max_abs_err = 0.0`），每次前向减少 1 次 Kernel 启动与 1 组 `cudaMallocAsync/cudaFreeAsync`（MLP `5->4`、`linear_2048` `2->1`），消除对应中间张量的逻辑读写（`2 MiB` / `32 MiB`），中位延迟获得 **1.06x～1.60x** 加速。
+3. **成本模型改进方向**：`mlp_odd` 第 1 层（`37x259x131`）切至 `wmma_64<false>` 后单层中位耗时反由 `6.53 us` 增至 `7.01 us`（`64x64x32` tile 有效覆盖率约 `38.3%` 且寄存器更高），表明单一 `M×N×K` 阈值不足以精准预测非整除矩阵的 WMMA 收益，已列入 V3 成本模型改进方向。
+4. **小模型存在明显非计算执行开销**：`nsys` 同一时间线统计显示，D 组小模型在 GPU 计算 Kernel 之间存在显著间隔（`mlp_small` 81.2%、`mlp_512` 32.9%、`linear_2048` 仅 1.0%），且关联分析表明后续 CPU `cudaLaunchKernel` 均在前一 Kernel 结束前即已返回；后续优先在 V3 通过静态显存规划（消除逐轮动态 `alloc/free`）、`BiasReLUCast` 与执行调度实验量化并消除该开销。
 
 ## 6. 开发进度与后续规划
 
@@ -135,8 +144,8 @@ python3 tools/kwc.py examples/04_mlp_2layer_fp16_nk.mlir --prepack --fuse-bias-r
 - [x] V2.1：FP16 显式精度语义（`kw.cast`/`kw_rt.cast`）、WMMA 64/128-tile 移植与细粒度运行期对齐保护、FP16 NK/KN 端到端对拍通过
 - [x] V2.2：编译期权重预打包优化 Pass（`--kw-prepack-weights`）、共享权重局部改写、阈值覆盖与同模型混合决策验证通过
 - [x] V2.3：独立 Bias-ReLU 算子融合 Pass（`--kw-fuse-bias-relu`）、`kw.bias_relu`/`kw_rt.bias_relu`、融合 CUDA Kernel 与真卡逐位一致对拍通过
-- [ ] V2.4：A/B/C/D 四组控制变量消融实验与 `nsys`/`ncu` 硬件性能归因
+- [x] V2.4：A/B/C/D 四组控制变量消融实验（无 Profiling 多轮中位数）与 `nsys`/`cuobjdump` 硬件归因完成
 - [ ] V2.5：轻量 `torch.fx` 前端导出与 Python `ctypes` 零拷贝双参考对拍
-- [ ] V3+：增量扩展 `Softmax` 验证可扩展性、按需显存复用 Pass、ONNX 前端与量化方向探索
+- [ ] V3+：增量扩展 `Softmax` 验证可扩展性、静态显存规划与复用 Pass、成本模型改进与 ONNX/量化方向探索
 
-当前状态：V1 全链路与 V2.1～V2.3（FP16 WMMA 执行路径 + 编译期权重预打包 + 独立 Bias-ReLU 算子融合）已完成并通过真卡验证，下一阶段将推进 V2.4 四组控制变量消融实验与 `nsys`/`ncu` 硬件归因。
+当前状态：V1 全链路与 V2.1～V2.4（FP16 WMMA、权重预打包、Bias-ReLU 融合与四组控制变量硬件归因）已完成并通过验证，下一阶段将推进 V2.5 轻量 `torch.fx` 前端与 Python 零拷贝对拍。

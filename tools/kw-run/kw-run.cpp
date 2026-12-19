@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <cuda_fp16.h>
 
 namespace {
@@ -305,7 +306,7 @@ ModelManifest loadManifest(const std::string& json_path) {
 
 void printUsage() {
 	std::cerr << "Usage: kw-run --model-dir <dir> [--input <in.bin>] [--output <out.bin>] "
-	             "[--warmup <N>] [--iters <N>]\n";
+	             "[--warmup <N>] [--iters <N>] [--rounds <N>]\n";
 }
 
 }  // namespace
@@ -316,6 +317,7 @@ int main(int argc, char** argv) {
 	std::string output_path;
 	int warmup = 5;
 	int iters = 20;
+	int rounds = 1;
 
 	for (int i = 1; i < argc; ++i) {
 		std::string arg = argv[i];
@@ -329,10 +331,15 @@ int main(int argc, char** argv) {
 			warmup = std::stoi(argv[++i]);
 		} else if (arg == "--iters" && i + 1 < argc) {
 			iters = std::stoi(argv[++i]);
+		} else if (arg == "--rounds" && i + 1 < argc) {
+			rounds = std::stoi(argv[++i]);
 		} else {
 			printUsage();
 			return 1;
 		}
+	}
+	if (rounds < 1) {
+		rounds = 1;
 	}
 
 	if (model_dir.empty()) {
@@ -472,8 +479,11 @@ int main(int argc, char** argv) {
 			writeBinaryFile(output_path, host_out);
 		}
 
-		// 6. 可选稳态 GPU 延迟计时（同 stream 上 CUDA Event 精确包夹）。
+		// 6. 可选稳态 GPU 延迟计时：单次充分 warmup 锁定升频后，按 rounds 采集多批 CUDA Event 耗时。
 		float avg_ms = 0.0f;
+		float median_ms = 0.0f;
+		float min_ms = 0.0f;
+		float max_ms = 0.0f;
 		if (iters > 0) {
 			for (int w = 0; w < warmup; ++w) {
 				rc = forward_fn(
@@ -490,27 +500,50 @@ int main(int argc, char** argv) {
 			cudaEvent_t ev_stop = nullptr;
 			CUDA_CHECK(cudaEventCreate(&ev_start));
 			CUDA_CHECK(cudaEventCreate(&ev_stop));
-			CUDA_CHECK(cudaEventRecord(ev_start, stream));
-			for (int it = 0; it < iters; ++it) {
-				rc = forward_fn(
-					input_descs.data(), static_cast<int32_t>(input_descs.size()),
-					output_descs.data(), static_cast<int32_t>(output_descs.size()),
-					&weight_table, static_cast<void*>(stream));
-				if (rc != KW_OK) {
-					throw std::runtime_error("kw_model_forward failed during benchmark");
+
+			std::vector<float> round_avgs;
+			round_avgs.reserve(static_cast<size_t>(rounds));
+			double sum_avg = 0.0;
+
+			for (int r = 0; r < rounds; ++r) {
+				CUDA_CHECK(cudaEventRecord(ev_start, stream));
+				for (int it = 0; it < iters; ++it) {
+					rc = forward_fn(
+						input_descs.data(), static_cast<int32_t>(input_descs.size()),
+						output_descs.data(), static_cast<int32_t>(output_descs.size()),
+						&weight_table, static_cast<void*>(stream));
+					if (rc != KW_OK) {
+						throw std::runtime_error("kw_model_forward failed during benchmark");
+					}
 				}
+				CUDA_CHECK(cudaEventRecord(ev_stop, stream));
+				CUDA_CHECK(cudaEventSynchronize(ev_stop));
+				float total_ms = 0.0f;
+				CUDA_CHECK(cudaEventElapsedTime(&total_ms, ev_start, ev_stop));
+				float per_iter_ms = total_ms / static_cast<float>(iters);
+				round_avgs.push_back(per_iter_ms);
+				sum_avg += static_cast<double>(per_iter_ms);
 			}
-			CUDA_CHECK(cudaEventRecord(ev_stop, stream));
-			CUDA_CHECK(cudaEventSynchronize(ev_stop));
-			float total_ms = 0.0f;
-			CUDA_CHECK(cudaEventElapsedTime(&total_ms, ev_start, ev_stop));
-			avg_ms = total_ms / static_cast<float>(iters);
+
 			cudaEventDestroy(ev_start);
 			cudaEventDestroy(ev_stop);
+
+			std::sort(round_avgs.begin(), round_avgs.end());
+			avg_ms = static_cast<float>(sum_avg / static_cast<double>(rounds));
+			min_ms = round_avgs.front();
+			max_ms = round_avgs.back();
+			if (rounds % 2 == 1) {
+				median_ms = round_avgs[rounds / 2];
+			} else {
+				median_ms = 0.5f * (round_avgs[rounds / 2 - 1] + round_avgs[rounds / 2]);
+			}
 		}
 
-		std::printf("[kw-run] PASS model=%s out_bytes=%zu avg_gpu=%.4f ms (%.1f us, warmup=%d, iters=%d)\n",
-		            model_dir.c_str(), host_out.size(), avg_ms, avg_ms * 1000.0f, warmup, iters);
+		std::printf(
+			"[kw-run] PASS model=%s out_bytes=%zu avg_gpu=%.4f ms "
+			"(%.1f us, median=%.4f ms, min=%.4f ms, max=%.4f ms, warmup=%d, iters=%d, rounds=%d)\n",
+			model_dir.c_str(), host_out.size(), avg_ms, avg_ms * 1000.0f,
+			median_ms, min_ms, max_ms, warmup, iters, rounds);
 		cleanup();
 		return 0;
 	} catch (const std::exception& ex) {

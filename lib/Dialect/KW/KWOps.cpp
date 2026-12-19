@@ -250,6 +250,9 @@ LogicalResult BiasReluOp::verify() {
 		return emitOpError("bias element type must match input element type");
 	if (biasType.getDimSize(0) != inType.getDimSize(1))
 		return emitOpError("bias length ") << biasType.getDimSize(0) << " does not match input columns " << inType.getDimSize(1);
+	// 当前 CUDA Runtime 仅实现 FP32 逐元素/融合内核，编译期提前拦截非 f32 输入
+	if (!inType.getElementType().isF32())
+		return emitOpError("currently only supports f32 tensors");
 	return success();
 }
 

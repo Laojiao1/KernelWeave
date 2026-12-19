@@ -13,7 +13,11 @@ ir_dumps/
 *.ptx
 *.cubin
 
-# 大体积权重与 Profiler 原始二进制采集文件（保留 .csv 和文本汇总）
+# 实验与测试结果输出目录（仅保留测试脚本代码，不上传 results 产物）
+results/
+experiments/**/results/
+
+# 大体积权重与 Profiler 原始二进制采集文件
 *.bin
 *.nsys-rep
 *.ncu-rep

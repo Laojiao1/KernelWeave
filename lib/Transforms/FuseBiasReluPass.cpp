@@ -18,7 +18,7 @@ struct FuseBiasAddReluPattern : public OpRewritePattern<ReluOp> {
     LogicalResult matchAndRewrite(ReluOp reluOp, PatternRewriter &rewriter) const override {
         auto biasAddOp = reluOp.getInput().getDefiningOp<BiasAddOp>();
         if (!biasAddOp) return failure();
-        // 多消费者保护：只有单使用者时才允许融合
+        // 多消费者保护：检查 BiasAdd 结果的使用次数，只有单使用者时才允许融合
         if (!biasAddOp.getResult().hasOneUse()) return failure();
         // 当前融合 CUDA Kernel 实现为 FP32，非 F32 保持原样不融合
         auto inType = llvm::cast<RankedTensorType>(biasAddOp.getInput().getType());

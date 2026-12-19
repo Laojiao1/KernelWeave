@@ -75,3 +75,14 @@ module {
 		return %y : tensor<4x8xf32>
 	}
 }
+
+// -----
+
+// 负例 8：bias_relu 当前仅支持 f32，f16 应在图层 Verifier 阶段直接拦截
+module {
+	func.func @bias_relu_f16_unsupported(%x: tensor<4x8xf16>, %b: tensor<8xf16>) -> tensor<4x8xf16> {
+		// expected-error @+1 {{currently only supports f32 tensors}}
+		%y = kw.bias_relu %x, %b : (tensor<4x8xf16>, tensor<8xf16>) -> tensor<4x8xf16>
+		return %y : tensor<4x8xf16>
+	}
+}
