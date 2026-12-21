@@ -8,6 +8,7 @@ void registerPrepackWeightsPass();
 void registerFuseBiasReluPass();
 void registerDispatchGemmPass();
 void registerLowerKWToKWRTPass();
+void registerPlanMemoryPass();
 void registerLowerKWRTToLLVMPass();
 
 } // namespace mlir::kw

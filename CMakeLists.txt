@@ -106,6 +106,7 @@ add_library(KWTransforms STATIC
 	lib/Transforms/FuseBiasReluPass.cpp
 	lib/Transforms/DispatchGemmPass.cpp
 	lib/Transforms/LowerKWToKWRTPass.cpp
+	lib/Transforms/PlanMemoryPass.cpp
 	lib/Transforms/LowerKWRTToLLVMPass.cpp
 )
 add_dependencies(KWTransforms KWOpsIncGen KWRTOpsIncGen)

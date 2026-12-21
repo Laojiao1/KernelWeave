@@ -33,9 +33,10 @@ struct KWRTTypeConverter : public TypeConverter {
 	}
 };
 
-// 辅助函数：从已经改写过签名的函数入口基本块中取出 %weights、%stream 和第 j 个输出缓冲
+// 辅助函数：从已经改写过签名的函数入口基本块中取出 %weights 和 %stream
+// 尾部参数固定顺序：..., %weights, %ws, %stream
 static Value getWeightsArg(Block *block) {
-	return block->getArgument(block->getNumArguments() - 2);
+	return block->getArgument(block->getNumArguments() - 3);
 }
 
 static Value getStreamArg(Block *block) {
@@ -95,10 +96,13 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 		}
 		// 追加运行时权重表与 CUDA 流句柄参数
 		Type wtTy = kw_rt::WeightTableType::get(getContext());
+		Type wsTy = kw_rt::WorkspaceType::get(getContext());
 		Type stTy = kw_rt::StreamType::get(getContext());
 		sigConv.addInputs(wtTy);
+		sigConv.addInputs(wsTy);
 		sigConv.addInputs(stTy);
 		newInputs.push_back(wtTy);
+		newInputs.push_back(wsTy);
 		newInputs.push_back(stTy);
 
 		FunctionType newFnTy = rewriter.getFunctionType(newInputs, rewriter.getI32Type());
@@ -108,6 +112,8 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 			funcOp.setType(newFnTy);
 			funcOp->setAttr("kw.num_inputs", rewriter.getI32IntegerAttr(oldTy.getNumInputs()));
 			funcOp->setAttr("kw.num_outputs", rewriter.getI32IntegerAttr(oldTy.getNumResults()));
+			// 默认为动态分配模式（workspace_bytes = 0）；若后续执行 PlanMemoryPass 会覆盖为实际容量。
+			funcOp->setAttr("kw.workspace_bytes", rewriter.getI64IntegerAttr(0));
 		});
 		if (failed(rewriter.convertRegionTypes(&funcOp.getBody(), *getTypeConverter(), &sigConv)))
 			return failure();
@@ -346,14 +352,16 @@ struct LowerKWToKWRTPass
 		// func.func 只有完成 DPS 签名改写后才算合法
 		target.addDynamicallyLegalOp<func::FuncOp>([](func::FuncOp op) {
 			FunctionType fnTy = op.getFunctionType();
-			// 返回值必须是单个 i32 且最后两个输入参数类型必须分别是 !kw_rt.weight_table 和 !kw_rt.stream 才算合法
+			// 返回值必须是单个 i32，且最后三个输入参数类型必须依次为 !kw_rt.weight_table、!kw_rt.workspace 和 !kw_rt.stream
 			if (fnTy.getNumResults() != 1 || !fnTy.getResult(0).isInteger(32))
 				return false;
-			if (fnTy.getNumInputs() < 2)
+			if (fnTy.getNumInputs() < 3)
 				return false;
-			return llvm::isa<kw_rt::WeightTableType>(fnTy.getInput(fnTy.getNumInputs() - 2)) &&
+			return llvm::isa<kw_rt::WeightTableType>(fnTy.getInput(fnTy.getNumInputs() - 3)) &&
+				llvm::isa<kw_rt::WorkspaceType>(fnTy.getInput(fnTy.getNumInputs() - 2)) &&
 				llvm::isa<kw_rt::StreamType>(fnTy.getInput(fnTy.getNumInputs() - 1));
 		});
+		
 		// func.return 只有返回单个 i32 状态码时才算合法。
 		target.addDynamicallyLegalOp<func::ReturnOp>([](func::ReturnOp op) {
 			// 操作数必须只有 1 个且类型是 i32

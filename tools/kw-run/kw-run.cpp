@@ -197,6 +197,10 @@ struct TensorSpec {
 };
 
 struct ModelManifest {
+	int64_t abi_version = 0;
+	std::string memory_plan_mode = "none";
+	int64_t workspace_bytes = 0;
+	int64_t dynamic_allocs = 0;
 	std::string bin_file;
 	std::vector<TensorSpec> inputs;
 	std::vector<TensorSpec> outputs;
@@ -291,6 +295,21 @@ void writeBinaryFile(const std::string& path, const std::vector<uint8_t>& buf) {
 ModelManifest loadManifest(const std::string& json_path) {
 	JsonValue root = MiniJsonParser(readTextFile(json_path)).parse();
 	ModelManifest m;
+	m.abi_version = root.at("abi_version").int_val;
+	if (m.abi_version != KW_ABI_VERSION) {
+		throw std::runtime_error(
+			"Unsupported model ABI version " + std::to_string(m.abi_version) +
+			" (runner expects " + std::to_string(KW_ABI_VERSION) + ", please recompile model)");
+	}
+	m.memory_plan_mode = root.at("memory_plan_mode").str_val;
+	m.workspace_bytes = root.at("workspace_bytes").int_val;
+	if (m.workspace_bytes < 0) {
+		throw std::runtime_error("Negative workspace_bytes in weights.json");
+	}
+	auto dyn_it = root.obj_val.find("dynamic_allocs");
+	if (dyn_it != root.obj_val.end()) {
+		m.dynamic_allocs = dyn_it->second.int_val;
+	}
 	m.bin_file = root.at("bin_file").str_val;
 	for (const auto& item : root.at("inputs").arr_val) {
 		m.inputs.push_back(parseTensorSpec(item, false));
@@ -306,7 +325,7 @@ ModelManifest loadManifest(const std::string& json_path) {
 
 void printUsage() {
 	std::cerr << "Usage: kw-run --model-dir <dir> [--input <in.bin>] [--output <out.bin>] "
-	             "[--warmup <N>] [--iters <N>] [--rounds <N>]\n";
+	             "[--warmup <N>] [--iters <N>] [--rounds <N>] [--cuda-graph]\n";
 }
 
 }  // namespace
@@ -318,6 +337,7 @@ int main(int argc, char** argv) {
 	int warmup = 5;
 	int iters = 20;
 	int rounds = 1;
+	bool use_cuda_graph = false;
 
 	for (int i = 1; i < argc; ++i) {
 		std::string arg = argv[i];
@@ -333,6 +353,8 @@ int main(int argc, char** argv) {
 			iters = std::stoi(argv[++i]);
 		} else if (arg == "--rounds" && i + 1 < argc) {
 			rounds = std::stoi(argv[++i]);
+		} else if (arg == "--cuda-graph") {
+			use_cuda_graph = true;
 		} else {
 			printUsage();
 			return 1;
@@ -349,17 +371,23 @@ int main(int argc, char** argv) {
 
 	void* so_handle = nullptr;
 	void* d_weights_blob = nullptr;
+	void* d_workspace = nullptr;
 	std::vector<void*> d_inputs;
 	std::vector<void*> d_outputs;
 	cudaStream_t stream = nullptr;
+	cudaGraph_t cuda_graph = nullptr;
+	cudaGraphExec_t cuda_graph_exec = nullptr;
 
 	auto cleanup = [&]() {
+		if (cuda_graph_exec) cudaGraphExecDestroy(cuda_graph_exec);
+		if (cuda_graph) cudaGraphDestroy(cuda_graph);
 		for (void* p : d_inputs) {
 			if (p) cudaFree(p);
 		}
 		for (void* p : d_outputs) {
 			if (p) cudaFree(p);
 		}
+		if (d_workspace) cudaFree(d_workspace);
 		if (d_weights_blob) cudaFree(d_weights_blob);
 		if (stream) cudaStreamDestroy(stream);
 		if (so_handle) dlclose(so_handle);
@@ -370,6 +398,12 @@ int main(int argc, char** argv) {
 		ModelManifest manifest = loadManifest(model_dir + "/weights.json");
 		if (manifest.inputs.empty() || manifest.outputs.empty()) {
 			throw std::runtime_error("Model manifest must have at least 1 input and 1 output");
+		}
+		// 准入判定看 memory_plan_mode 与 dynamic_allocs：单层静态 GEMM 虽然 workspace_bytes==0 但无动态 alloc，允许捕获。
+		if (use_cuda_graph && (manifest.memory_plan_mode == "none" || manifest.dynamic_allocs > 0)) {
+			throw std::runtime_error(
+				"Cannot enable --cuda-graph for dynamic memory mode '" + manifest.memory_plan_mode +
+				"' (dynamic_allocs=" + std::to_string(manifest.dynamic_allocs) + ")");
 		}
 
 		// 2. 动态加载 AOT 产物 model.so 并解析统一 C ABI 入口符号 kw_model_forward。
@@ -463,21 +497,86 @@ int main(int argc, char** argv) {
 			output_descs.push_back(makeTensorDesc(d_out, spec.dtype, spec.shape));
 		}
 
-		// 5. 先执行 1 次完整验证前向，同步并回拷输出，确保落盘数值干净可复现。
+		// 4b. 若静态显存规划要求 Workspace，则在加载期一次性预分配（cudaMalloc 默认满足 256B 对齐）。
+		if (manifest.workspace_bytes > 0) {
+			CUDA_CHECK(cudaMalloc(&d_workspace, static_cast<size_t>(manifest.workspace_bytes)));
+			if (reinterpret_cast<uintptr_t>(d_workspace) % 256 != 0) {
+				throw std::runtime_error("Allocated workspace pointer is not 256B aligned");
+			}
+		}
+
+		// 5. 先执行 1 次普通验证前向，保存参考输出并采集进程级 GPU 已用显存口径。
 		int32_t rc = forward_fn(
 			input_descs.data(), static_cast<int32_t>(input_descs.size()),
 			output_descs.data(), static_cast<int32_t>(output_descs.size()),
-			&weight_table, static_cast<void*>(stream));
+			&weight_table,
+			d_workspace, manifest.workspace_bytes,
+			static_cast<void*>(stream));
 		if (rc != KW_OK) {
 			throw std::runtime_error("kw_model_forward failed with status code: " + std::to_string(rc));
 		}
 		CUDA_CHECK(cudaStreamSynchronize(stream));
 
+		size_t free_mem = 0;
+		size_t total_mem = 0;
+		CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+		double gpu_used_mib = static_cast<double>(total_mem - free_mem) / (1024.0 * 1024.0);
+
 		std::vector<uint8_t> host_out(static_cast<size_t>(manifest.outputs[0].nbytes));
 		CUDA_CHECK(cudaMemcpy(host_out.data(), d_outputs[0], host_out.size(), cudaMemcpyDeviceToHost));
+
+		// 5b. 可选 CUDA Graph 捕获与真实回放输出验证。
+		if (use_cuda_graph) {
+			CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+			rc = forward_fn(
+				input_descs.data(), static_cast<int32_t>(input_descs.size()),
+				output_descs.data(), static_cast<int32_t>(output_descs.size()),
+				&weight_table,
+				d_workspace, manifest.workspace_bytes,
+				static_cast<void*>(stream));
+			// 先结束捕获再校验 rc，避免失败路径把流遗留在 capturing 状态。
+			CUDA_CHECK(cudaStreamEndCapture(stream, &cuda_graph));
+			if (rc != KW_OK) {
+				throw std::runtime_error("kw_model_forward failed during CUDA Graph capture: " + std::to_string(rc));
+			}
+			// CUDA 12.8 使用 3 参数版本 cudaGraphInstantiate(exec, graph, flags)。
+			CUDA_CHECK(cudaGraphInstantiate(&cuda_graph_exec, cuda_graph, 0));
+
+			// 覆写非零哨兵值 0xA5，确保后续校验与落盘的是 Graph 回放真正写出的结果，而非普通前向残留。
+			for (size_t j = 0; j < d_outputs.size(); ++j) {
+				CUDA_CHECK(cudaMemsetAsync(
+					d_outputs[j], 0xA5, static_cast<size_t>(manifest.outputs[j].nbytes), stream));
+			}
+			CUDA_CHECK(cudaGraphLaunch(cuda_graph_exec, stream));
+			CUDA_CHECK(cudaStreamSynchronize(stream));
+
+			std::vector<uint8_t> replay_out(host_out.size());
+			CUDA_CHECK(cudaMemcpy(replay_out.data(), d_outputs[0], replay_out.size(), cudaMemcpyDeviceToHost));
+			if (std::memcmp(host_out.data(), replay_out.data(), host_out.size()) != 0) {
+				throw std::runtime_error("CUDA Graph replay output mismatch with eager forward");
+			}
+			host_out.swap(replay_out);
+		}
+
 		if (!output_path.empty()) {
 			writeBinaryFile(output_path, host_out);
 		}
+
+		auto launch_once = [&]() {
+			if (use_cuda_graph) {
+				CUDA_CHECK(cudaGraphLaunch(cuda_graph_exec, stream));
+			} else {
+				int32_t step_rc = forward_fn(
+					input_descs.data(), static_cast<int32_t>(input_descs.size()),
+					output_descs.data(), static_cast<int32_t>(output_descs.size()),
+					&weight_table,
+					d_workspace, manifest.workspace_bytes,
+					static_cast<void*>(stream));
+				if (step_rc != KW_OK) {
+					throw std::runtime_error("kw_model_forward failed during execution");
+				}
+			}
+		};
 
 		// 6. 可选稳态 GPU 延迟计时：单次充分 warmup 锁定升频后，按 rounds 采集多批 CUDA Event 耗时。
 		float avg_ms = 0.0f;
@@ -486,13 +585,7 @@ int main(int argc, char** argv) {
 		float max_ms = 0.0f;
 		if (iters > 0) {
 			for (int w = 0; w < warmup; ++w) {
-				rc = forward_fn(
-					input_descs.data(), static_cast<int32_t>(input_descs.size()),
-					output_descs.data(), static_cast<int32_t>(output_descs.size()),
-					&weight_table, static_cast<void*>(stream));
-				if (rc != KW_OK) {
-					throw std::runtime_error("kw_model_forward failed during warmup");
-				}
+				launch_once();
 			}
 			CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -508,13 +601,7 @@ int main(int argc, char** argv) {
 			for (int r = 0; r < rounds; ++r) {
 				CUDA_CHECK(cudaEventRecord(ev_start, stream));
 				for (int it = 0; it < iters; ++it) {
-					rc = forward_fn(
-						input_descs.data(), static_cast<int32_t>(input_descs.size()),
-						output_descs.data(), static_cast<int32_t>(output_descs.size()),
-						&weight_table, static_cast<void*>(stream));
-					if (rc != KW_OK) {
-						throw std::runtime_error("kw_model_forward failed during benchmark");
-					}
+					launch_once();
 				}
 				CUDA_CHECK(cudaEventRecord(ev_stop, stream));
 				CUDA_CHECK(cudaEventSynchronize(ev_stop));
@@ -540,9 +627,11 @@ int main(int argc, char** argv) {
 		}
 
 		std::printf(
-			"[kw-run] PASS model=%s out_bytes=%zu avg_gpu=%.4f ms "
+			"[kw-run] PASS model=%s plan=%s graph=%d ws=%lld B gpu_used_mib=%.1f out_bytes=%zu avg_gpu=%.4f ms "
 			"(%.1f us, median=%.4f ms, min=%.4f ms, max=%.4f ms, warmup=%d, iters=%d, rounds=%d)\n",
-			model_dir.c_str(), host_out.size(), avg_ms, avg_ms * 1000.0f,
+			model_dir.c_str(), manifest.memory_plan_mode.c_str(), use_cuda_graph ? 1 : 0,
+			static_cast<long long>(manifest.workspace_bytes), gpu_used_mib,
+			host_out.size(), avg_ms, avg_ms * 1000.0f,
 			median_ms, min_ms, max_ms, warmup, iters, rounds);
 		cleanup();
 		return 0;

@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Sequence, Union
 
 import torch
 
-
+KW_ABI_VERSION = 2
 # 与 include/KernelWeave/Common/ABI.h 中 KwStatus / KwDType 逐值一致。
 KW_STATUS_NAMES = {
 	0: "KW_OK",
@@ -103,6 +103,17 @@ class KwModelRunner:
 			raise FileNotFoundError(f"[kw_py_runner] Incomplete model package under {self.model_dir}")
 
 		self.manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+		abi_version = self.manifest.get("abi_version")
+		if abi_version != KW_ABI_VERSION:
+			raise RuntimeError(
+				f"[kw_py_runner] Unsupported model ABI version {abi_version!r} "
+				f"(runner expects {KW_ABI_VERSION}, please recompile model)"
+			)
+		self.memory_plan_mode: str = str(self.manifest.get("memory_plan_mode", "none"))
+		self.workspace_bytes: int = int(self.manifest.get("workspace_bytes", 0))
+		self.dynamic_allocs: int = int(self.manifest.get("dynamic_allocs", 0))
+		if self.workspace_bytes < 0:
+			raise ValueError(f"[kw_py_runner] Negative workspace_bytes: {self.workspace_bytes}")
 		self.input_specs: List[Dict[str, object]] = self.manifest["inputs"]
 		self.output_specs: List[Dict[str, object]] = self.manifest["outputs"]
 		self.weight_specs: List[Dict[str, object]] = self.manifest["weights"]
@@ -147,6 +158,36 @@ class KwModelRunner:
 		self._weight_table = KwWeightTable()
 		self._weight_table.entries = self._weight_entries if n_weights > 0 else None
 		self._weight_table.count = n_weights
+
+		# 2b. 若静态显存规划要求 Workspace，则在加载期一次性预分配并切出严格 256B 对齐基址。
+		self._workspace_backing: Optional[torch.Tensor] = None
+		self._workspace_buf: Optional[torch.Tensor] = None
+		self._workspace_ptr: int = 0
+		if self.workspace_bytes > 0:
+			ws_backing = torch.empty(self.workspace_bytes + 256, dtype=torch.uint8, device=self.device)
+			ws_pad = (-ws_backing.data_ptr()) % 256
+			ws_buf = ws_backing[ws_pad : ws_pad + self.workspace_bytes]
+			ws_ptr = ws_buf.data_ptr()
+			if ws_ptr % 256 != 0:
+				raise RuntimeError(f"[kw_py_runner] Internal error: workspace ptr {hex(ws_ptr)} not 256B aligned")
+			self._workspace_backing = ws_backing
+			self._workspace_buf = ws_buf
+			self._workspace_ptr = ws_ptr
+
+		# 3. 加载 model.so（通过内置 RPATH 自动定位 libkernelweave_cuda_rt.so）并绑定 8 参数 C 入口签名。
+		self._lib = ctypes.CDLL(str(so_path), mode=ctypes.RTLD_LOCAL)
+		self._forward_fn = self._lib.kw_model_forward
+		self._forward_fn.argtypes = [
+			ctypes.POINTER(KwTensorDesc),
+			ctypes.c_int32,
+			ctypes.POINTER(KwTensorDesc),
+			ctypes.c_int32,
+			ctypes.POINTER(KwWeightTable),
+			ctypes.c_void_p,
+			ctypes.c_int64,
+			ctypes.c_void_p,
+		]
+		self._forward_fn.restype = ctypes.c_int32
 
 		# 3. 加载 model.so（通过内置 RPATH 自动定位 libkernelweave_cuda_rt.so）并绑定 C 入口签名。
 		self._lib = ctypes.CDLL(str(so_path), mode=ctypes.RTLD_LOCAL)
@@ -233,6 +274,8 @@ class KwModelRunner:
 				out_descs,
 				len(out_list),
 				ctypes.byref(self._weight_table),
+				ctypes.c_void_p(self._workspace_ptr),
+				ctypes.c_int64(self.workspace_bytes),
 				ctypes.c_void_p(stream_obj.cuda_stream),
 			)
 		)

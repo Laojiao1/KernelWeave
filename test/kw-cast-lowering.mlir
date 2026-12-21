@@ -7,6 +7,7 @@ module {
 	// RT-SAME: %[[IN:.*]]: !kw_rt.buffer<tensor<16x32xf32>>,
 	// RT-SAME: %[[OUT:.*]]: !kw_rt.buffer<tensor<16x32xf16>>,
 	// RT-SAME: %[[WT:.*]]: !kw_rt.weight_table,
+	// RT-SAME: %[[WS:.*]]: !kw_rt.workspace,
 	// RT-SAME: %[[ST:.*]]: !kw_rt.stream) -> i32
 	// RT-NOT: kw_rt.alloc
 	// RT: kw_rt.cast %[[IN]], %[[OUT]], %[[ST]] : (<tensor<16x32xf32>>, <tensor<16x32xf16>>, !kw_rt.stream)
@@ -29,6 +30,7 @@ module {
 	// RT-SAME: %[[IN:[a-zA-Z0-9_]+]]: !kw_rt.buffer<tensor<16x32xf32>>,
 	// RT-SAME: %[[OUT:[a-zA-Z0-9_]+]]: !kw_rt.buffer<tensor<16x32xf32>>,
 	// RT-SAME: %[[WT:[a-zA-Z0-9_]+]]: !kw_rt.weight_table,
+	// RT-SAME: %[[WS:[a-zA-Z0-9_]+]]: !kw_rt.workspace,
 	// RT-SAME: %[[ST:[a-zA-Z0-9_]+]]: !kw_rt.stream) -> i32
 	// RT-NOT: kw_rt.alloc
 	// RT: kw_rt.cast %[[IN]], %[[OUT]], %[[ST]] : (<tensor<16x32xf32>>, <tensor<16x32xf32>>, !kw_rt.stream)

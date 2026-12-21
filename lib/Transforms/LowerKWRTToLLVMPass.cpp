@@ -23,6 +23,7 @@ struct KWRTToLLVMTypeConverter : public TypeConverter {
 		auto ptrTy = LLVM::LLVMPointerType::get(ctx);
 		addConversion([ptrTy](kw_rt::BufferType) -> Type { return ptrTy; });
 		addConversion([ptrTy](kw_rt::WeightTableType) -> Type { return ptrTy; });
+		addConversion([ptrTy](kw_rt::WorkspaceType) -> Type { return ptrTy; });
 		addConversion([ptrTy](kw_rt::StreamType) -> Type { return ptrTy; });
 	}
 };
@@ -153,7 +154,7 @@ static void accumulateStatus(OpBuilder &builder, Location loc, const llvm::Dense
 	builder.create<LLVM::StoreOp>(loc, next, slot);
 }
 
-// 1. 将 func.func 转为内部 llvm.func，并在入口块顶部插入 %status_slot = alloca i32 初始为 0
+// 将 func.func 转为内部 llvm.func，并在入口块顶部插入 %status_slot = alloca i32 初始为 0
 struct FuncToLLVMLowering : public OpConversionPattern<func::FuncOp> {
 	FuncToLLVMLowering(TypeConverter &tc, MLIRContext *ctx, llvm::DenseMap<Operation *, Value> &slots)
 		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
@@ -180,6 +181,8 @@ struct FuncToLLVMLowering : public OpConversionPattern<func::FuncOp> {
 			newFunc->setAttr("kw.num_inputs", nIn);
 		if (auto nOut = funcOp->getAttr("kw.num_outputs"))
 			newFunc->setAttr("kw.num_outputs", nOut);
+		if (auto wsBytes = funcOp->getAttr("kw.workspace_bytes"))
+			newFunc->setAttr("kw.workspace_bytes", wsBytes);
 
 		rewriter.inlineRegionBefore(funcOp.getBody(), newFunc.getBody(), newFunc.getBody().end());
 		if (failed(rewriter.convertRegionTypes(&newFunc.getBody(), *getTypeConverter(), &sigConv)))
@@ -205,7 +208,7 @@ struct FuncToLLVMLowering : public OpConversionPattern<func::FuncOp> {
 	llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 2. arith.constant -> llvm.mlir.constant
+// arith.constant -> llvm.mlir.constant
 struct ArithConstantLowering : public OpConversionPattern<arith::ConstantOp> {
 	using OpConversionPattern::OpConversionPattern;
 
@@ -216,7 +219,7 @@ struct ArithConstantLowering : public OpConversionPattern<arith::ConstantOp> {
 	}
 };
 
-// 3. func.return -> 从 %status_slot 读出最终错误码并 llvm.return
+// func.return -> 从 %status_slot 读出最终错误码并 llvm.return
 struct ReturnToLLVMLowering : public OpConversionPattern<func::ReturnOp> {
 	ReturnToLLVMLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -237,7 +240,7 @@ struct ReturnToLLVMLowering : public OpConversionPattern<func::ReturnOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 4. kw_rt.get_weight -> 全局字符串 + 栈上 void* 槽 + llvm.call @kw_rt_lookup_weight + llvm.load
+// kw_rt.get_weight -> 全局字符串 + 栈上 void* 槽 + llvm.call @kw_rt_lookup_weight + llvm.load
 struct RTGetWeightLowering : public OpConversionPattern<kw_rt::GetWeightOp> {
 	RTGetWeightLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -274,7 +277,7 @@ struct RTGetWeightLowering : public OpConversionPattern<kw_rt::GetWeightOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 5. kw_rt.alloc -> 栈上 void* 槽 + llvm.call @kw_rt_alloc + llvm.load
+// kw_rt.alloc -> 栈上 void* 槽 + llvm.call @kw_rt_alloc + llvm.load
 struct RTAllocLowering : public OpConversionPattern<kw_rt::AllocOp> {
 	RTAllocLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -310,7 +313,7 @@ struct RTAllocLowering : public OpConversionPattern<kw_rt::AllocOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 6. kw_rt.dealloc -> llvm.call @kw_rt_free
+// kw_rt.dealloc -> llvm.call @kw_rt_free
 struct RTDeallocLowering : public OpConversionPattern<kw_rt::DeallocOp> {
 	RTDeallocLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -336,7 +339,30 @@ struct RTDeallocLowering : public OpConversionPattern<kw_rt::DeallocOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 7. kw_rt.gemm -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_gemm
+// kw_rt.workspace_view -> 字节级 llvm.getelementptr（0 偏移直接透传基址，避免冗余指令）
+struct RTWorkspaceViewLowering : public OpConversionPattern<kw_rt::WorkspaceViewOp> {
+	using OpConversionPattern::OpConversionPattern;
+
+	LogicalResult matchAndRewrite(kw_rt::WorkspaceViewOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		const int64_t offset = op.getOffset();
+		if (offset == 0) {
+			rewriter.replaceOp(op, adaptor.getWorkspace());
+			return success();
+		}
+		auto ptrTy = LLVM::LLVMPointerType::get(getContext());
+		auto i8Ty = rewriter.getI8Type();
+		auto i64Ty = rewriter.getI64Type();
+		// MLIR 18 的 GEPArg 常量构造只接受 int32_t；传 i64 Value 既无截断风险又支持 >2 GiB 偏移。
+		Value vOffset = rewriter.create<LLVM::ConstantOp>(op.getLoc(), i64Ty, offset);
+		Value slicePtr = rewriter.create<LLVM::GEPOp>(
+			op.getLoc(), ptrTy, i8Ty, adaptor.getWorkspace(), ArrayRef<LLVM::GEPArg>{vOffset});
+		rewriter.replaceOp(op, slicePtr);
+		return success();
+	}
+};
+
+// kw_rt.gemm -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_gemm
 struct RTGemmLowering : public OpConversionPattern<kw_rt::GemmOp> {
 	RTGemmLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -378,7 +404,7 @@ struct RTGemmLowering : public OpConversionPattern<kw_rt::GemmOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 8. kw_rt.bias_add -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_bias_add
+// kw_rt.bias_add -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_bias_add
 struct RTBiasAddLowering : public OpConversionPattern<kw_rt::BiasAddOp> {
 	RTBiasAddLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -412,7 +438,7 @@ struct RTBiasAddLowering : public OpConversionPattern<kw_rt::BiasAddOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 9. kw_rt.relu -> 栈打包 2 个 KwTensorDesc + llvm.call @kw_rt_relu
+// kw_rt.relu -> 栈打包 2 个 KwTensorDesc + llvm.call @kw_rt_relu
 struct RTReluLowering : public OpConversionPattern<kw_rt::ReluOp> {
 	RTReluLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -444,7 +470,7 @@ struct RTReluLowering : public OpConversionPattern<kw_rt::ReluOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 10. kw_rt.cast -> 栈打包 2 个 KwTensorDesc + llvm.call @kw_rt_cast
+// kw_rt.cast -> 栈打包 2 个 KwTensorDesc + llvm.call @kw_rt_cast
 struct RTCastLowering : public OpConversionPattern<kw_rt::CastOp> {
 	RTCastLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -476,7 +502,7 @@ struct RTCastLowering : public OpConversionPattern<kw_rt::CastOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
-// 11. kw_rt.bias_relu -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_bias_relu
+// kw_rt.bias_relu -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_bias_relu
 struct RTBiasReluLowering : public OpConversionPattern<kw_rt::BiasReluOp> {
 	RTBiasReluLowering(TypeConverter &tc, MLIRContext *ctx,
 		const llvm::DenseMap<Operation *, Value> &slots)
@@ -513,44 +539,73 @@ struct RTBiasReluLowering : public OpConversionPattern<kw_rt::BiasReluOp> {
 // 生成 model.so 对外唯一导出的 C 入口：
 //   int32_t kw_model_forward(const KwTensorDesc* inputs, int32_t num_inputs,
 //                            const KwTensorDesc* outputs, int32_t num_outputs,
-//                            const KwWeightTable* weights, void* stream)
+//                            const KwWeightTable* weights,
+//                            void* workspace, int64_t workspace_bytes,
+//                            void* stream)
+// 生成 model.so 对外唯一导出的 C 入口：
+//   int32_t kw_model_forward(const KwTensorDesc* inputs, int32_t num_inputs,
+//                            const KwTensorDesc* outputs, int32_t num_outputs,
+//                            const KwWeightTable* weights,
+//                            void* workspace, int64_t workspace_bytes,
+//                            void* stream)
 static void emitModelForwardWrapper(ModuleOp module, LLVM::LLVMFuncOp targetFunc,
-	int32_t numInputs, int32_t numOutputs) {
+	int32_t numInputs, int32_t numOutputs, int64_t requiredWorkspaceBytes) {
 	MLIRContext *ctx = module.getContext();
 	Location loc = targetFunc.getLoc();
 	OpBuilder builder(ctx);
-	// builder 放到 module 末尾，在顶层追加这个对外包装函数
+    // builder 放到 module 末尾，在顶层追加这个对外包装函数
 	builder.setInsertionPointToEnd(module.getBody());
 
 	auto ptrTy = LLVM::LLVMPointerType::get(ctx);
 	auto i32Ty = IntegerType::get(ctx, 32);
+	auto i64Ty = IntegerType::get(ctx, 64);
 	LLVM::LLVMStructType descTy = getTensorDescStructType(ctx);
 
 	auto wrapperTy = LLVM::LLVMFunctionType::get(
-		i32Ty, {ptrTy, i32Ty, ptrTy, i32Ty, ptrTy, ptrTy}); // 对应对外暴露的 C 入口的参数列表
+		i32Ty, {ptrTy, i32Ty, ptrTy, i32Ty, ptrTy, ptrTy, i64Ty, ptrTy}); // 对应对外暴露的 C 入口的参数列表
 	auto wrapper = builder.create<LLVM::LLVMFuncOp>(
-		loc, "kw_model_forward", wrapperTy, LLVM::Linkage::External); // External 对外可见
+		loc, "kw_model_forward", wrapperTy, LLVM::Linkage::External);
 
 	Block *entry = wrapper.addEntryBlock(); // 入口块，负责拿参数并做检查
-	Block *okBlock = wrapper.addBlock(); 	// 参数个数合法时走 okBlock：拆描述符，调内部函数
-	Block *errBlock = wrapper.addBlock(); 	// 参数个数不对时走 errBlock：返回错误码
+	Block *okBlock = wrapper.addBlock(); // 参数个数合法时走 okBlock：拆描述符，调内部函数
+	Block *errBlock = wrapper.addBlock(); // 参数个数不对时走 errBlock：返回错误码
 
-	// entry 块：校验 num_inputs == expected && num_outputs == expected，不符直接跳 errBlock
+    // entry 块：校验 num_inputs == expected && num_outputs == expected，不符直接跳 errBlock
 	builder.setInsertionPointToStart(entry); // 把 builder 放到 module 末尾，准备在顶层追加这个对外包装函数
 	Value inputsPtr = entry->getArgument(0);
 	Value numInArg = entry->getArgument(1);
 	Value outputsPtr = entry->getArgument(2);
 	Value numOutArg = entry->getArgument(3);
 	Value weightsPtr = entry->getArgument(4);
-	Value streamPtr = entry->getArgument(5);
+	Value workspacePtr = entry->getArgument(5);
+	Value workspaceBytesArg = entry->getArgument(6);
+	Value streamPtr = entry->getArgument(7);
 
 	Value expIn = builder.create<LLVM::ConstantOp>(loc, i32Ty, static_cast<int64_t>(numInputs));
 	Value expOut = builder.create<LLVM::ConstantOp>(loc, i32Ty, static_cast<int64_t>(numOutputs));
 
 	Value badIn = builder.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::ne, numInArg, expIn); // numInArg != expIn?
 	Value badOut = builder.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::ne, numOutArg, expOut); // numOutArg != expIn?
-
+    
 	Value anyBad = builder.create<LLVM::OrOp>(loc, badIn, badOut); // badIn | badOut
+
+	// 静态显存规划模式（requiredWorkspaceBytes > 0）不存在运行期动态回退，必须在入口拦截非法 Workspace。
+	if (requiredWorkspaceBytes > 0) {
+		Value wsInt = builder.create<LLVM::PtrToIntOp>(loc, i64Ty, workspacePtr);
+		Value c0 = builder.create<LLVM::ConstantOp>(loc, i64Ty, static_cast<int64_t>(0));
+		Value cReq = builder.create<LLVM::ConstantOp>(loc, i64Ty, requiredWorkspaceBytes);
+		Value cMask = builder.create<LLVM::ConstantOp>(loc, i64Ty, static_cast<int64_t>(255));
+
+		Value wsIsNull = builder.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq, wsInt, c0);
+		// 用有符号 slt 而非无符号 ult，确保负数容量（如 -1）也能被准确拦截。
+		Value wsTooSmall = builder.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::slt, workspaceBytesArg, cReq);
+		Value lowBits = builder.create<LLVM::AndOp>(loc, wsInt, cMask);
+		Value wsUnaligned = builder.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::ne, lowBits, c0);
+
+		Value wsBad = builder.create<LLVM::OrOp>(loc, wsIsNull, wsTooSmall);
+		wsBad = builder.create<LLVM::OrOp>(loc, wsBad, wsUnaligned);
+		anyBad = builder.create<LLVM::OrOp>(loc, anyBad, wsBad);
+	}
 
 	builder.create<LLVM::CondBrOp>(loc, anyBad, errBlock, okBlock); // 类似三元运算符，1 则 errBlock，否则 okBlock
 
@@ -560,26 +615,27 @@ static void emitModelForwardWrapper(ModuleOp module, LLVM::LLVMFuncOp targetFunc
 		loc, i32Ty, static_cast<int64_t>(KW_ERR_INVALID_ARG)); // 在 errBlock 开头，生成一个常量
 	builder.create<LLVM::ReturnOp>(loc, ValueRange{errCode}); // 拦截返回
 
-	// okBlock：按 KwTensorDesc 数组步长（80B）逐个取出 inputs[i].data 与 outputs[j].data，转调内部函数
+	// okBlock：拆出输入/输出裸指针，连同 weights、workspace 与 stream 一起转调内部函数
 	builder.setInsertionPointToStart(okBlock);
 	SmallVector<Value> callArgs;
 	for (int32_t i = 0; i < numInputs; ++i) {
 		Value fieldDataPtr = builder.create<LLVM::GEPOp>(
 			// 在第 i 个 KwTensorDesc 中取出第 0 个字段
 			loc, ptrTy, descTy, inputsPtr, ArrayRef<LLVM::GEPArg>{i, 0});
-		callArgs.push_back(builder.create<LLVM::LoadOp>(loc, ptrTy, fieldDataPtr)); // 读 !llvm.ptr
+		callArgs.push_back(builder.create<LLVM::LoadOp>(loc, ptrTy, fieldDataPtr));
 	}
 	for (int32_t j = 0; j < numOutputs; ++j) {
 		Value fieldDataPtr = builder.create<LLVM::GEPOp>(
-			// 同理
+            // 在第 i 个 KwTensorDesc 中取出第 0 个字段
 			loc, ptrTy, descTy, outputsPtr, ArrayRef<LLVM::GEPArg>{j, 0});
-		callArgs.push_back(builder.create<LLVM::LoadOp>(loc, ptrTy, fieldDataPtr));
+		callArgs.push_back(builder.create<LLVM::LoadOp>(loc, ptrTy, fieldDataPtr)); // 读 !llvm.ptr
 	}
 	callArgs.push_back(weightsPtr);
+	callArgs.push_back(workspacePtr);
 	callArgs.push_back(streamPtr);
 
 	auto call = builder.create<LLVM::CallOp>(loc, targetFunc, callArgs); // 拿到 i32 返回码
-	// 把内部函数执行完的最终状态码直接作为 kw_model_forward 的返回值
+    // 把内部函数执行完的最终状态码直接作为 kw_model_forward 的返回值
 	builder.create<LLVM::ReturnOp>(loc, ValueRange{call.getResult()});
 }
 
@@ -616,7 +672,7 @@ struct LowerKWRTToLLVMPass
 		// 注册改写 Pattern
 		RewritePatternSet patterns(ctx);
 		patterns.add<FuncToLLVMLowering>(typeConverter, ctx, statusSlots); // func.func -> llvm.func
-		patterns.add<ArithConstantLowering>(typeConverter, ctx); // arith.constant -> LLVM::ConstantOp
+		patterns.add<ArithConstantLowering, RTWorkspaceViewLowering>(typeConverter, ctx); // arith.constant -> LLVM::ConstantOp
 		patterns.add<ReturnToLLVMLowering, 
 			RTGetWeightLowering, RTAllocLowering,RTDeallocLowering, 
 			RTGemmLowering, RTBiasAddLowering, RTReluLowering, RTCastLowering, RTBiasReluLowering
@@ -641,15 +697,19 @@ struct LowerKWRTToLLVMPass
 				}
 			}
 		}
-		// 读取输入/输出数量，删掉临时属性，生成 C 包装
+		// 读取输入/输出数量与 Workspace 容量，删掉临时属性，生成 C 包装
 		if (entryFunc && entryFunc->hasAttr("kw.num_inputs") && entryFunc->hasAttr("kw.num_outputs")) {
 			int32_t numIn = llvm::cast<IntegerAttr>(entryFunc->getAttr("kw.num_inputs")).getInt();
 			int32_t numOut = llvm::cast<IntegerAttr>(entryFunc->getAttr("kw.num_outputs")).getInt();
+			int64_t reqWsBytes = 0;
+			if (auto wsAttr = entryFunc->getAttr("kw.workspace_bytes")) {
+				reqWsBytes = llvm::cast<IntegerAttr>(wsAttr).getInt();
+				entryFunc->removeAttr("kw.workspace_bytes");
+			}
 			// 清理内部临时属性，保证 mlir-translate 导出 LLVM IR 时无未知属性警告
 			entryFunc->removeAttr("kw.num_inputs");
 			entryFunc->removeAttr("kw.num_outputs");
-			// 在模块末尾生成对外唯一导出的 C 入口 @kw_model_forward
-			emitModelForwardWrapper(module, entryFunc, numIn, numOut);
+			emitModelForwardWrapper(module, entryFunc, numIn, numOut, reqWsBytes);
 		}
 	}
 };

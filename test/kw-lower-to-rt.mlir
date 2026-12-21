@@ -6,9 +6,11 @@
 // CHECK-SAME: %[[X:.*]]: !kw_rt.buffer<tensor<128x128xf32>>,
 // CHECK-SAME: %[[OUT:.*]]: !kw_rt.buffer<tensor<128x64xf32>>,
 // CHECK-SAME: %[[WT:.*]]: !kw_rt.weight_table,
+// CHECK-SAME: %[[WS:.*]]: !kw_rt.workspace,
 // CHECK-SAME: %[[ST:.*]]: !kw_rt.stream) -> i32
 // CHECK-SAME: kw.num_inputs = 1 : i32
 // CHECK-SAME: kw.num_outputs = 1 : i32
+// CHECK-SAME: kw.workspace_bytes = 0 : i64
 // CHECK: %[[W1:.*]] = kw_rt.get_weight %[[WT]] {name = "w1"}
 // CHECK: %[[B1:.*]] = kw_rt.get_weight %[[WT]] {name = "b1"}
 // CHECK: %[[H1:.*]] = kw_rt.alloc %[[ST]] : (!kw_rt.stream) -> <tensor<128x256xf32>>

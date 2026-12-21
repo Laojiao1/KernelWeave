@@ -18,6 +18,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # 权重在 weights.bin 内的起始偏移统一按 256B 对齐，覆盖 float4(16B) 与 WMMA(32B) 对齐需求。
 WEIGHT_ALIGN_BYTES = 256
+KW_ABI_VERSION = 2
+
+WORKSPACE_BYTES_RE = re.compile(r'kw\.workspace_bytes\s*=\s*(\d+)\s*:\s*i64')
+KW_RT_ALLOC_RE = re.compile(r'\bkw_rt\.alloc\b')
 
 DTYPE_TO_BYTES = {
 	"f32": 4,
@@ -242,6 +246,15 @@ def resolve_tool(cli_path: Optional[str], default_candidates: List[str], tool_na
 				return found
 	raise FileNotFoundError(f"Could not locate required tool '{tool_name}'")
 
+def parse_kw_rt_workspace_info(kw_rt_text: str) -> Tuple[int, int]:
+	"""从规划后的 kw_rt IR 提取 workspace_bytes 与残留动态 kw_rt.alloc 数量。"""
+	match = WORKSPACE_BYTES_RE.search(kw_rt_text)
+	if not match:
+		raise RuntimeError("Could not find 'kw.workspace_bytes' attribute in kw_rt IR")
+	workspace_bytes = int(match.group(1))
+	dynamic_allocs = len(KW_RT_ALLOC_RE.findall(kw_rt_text))
+	return workspace_bytes, dynamic_allocs
+
 
 def main() -> int:
 	kw_root = pathlib.Path(__file__).resolve().parent.parent
@@ -266,6 +279,12 @@ def main() -> int:
 	parser.set_defaults(fuse_bias_relu=False)
 	parser.set_defaults(prepack=False)
 	parser.add_argument("--dump-ir-dir", type=pathlib.Path, default=None, help="Dump exact pipeline .kw.mlir/.kw_rt.mlir/.ll into this directory")
+	parser.add_argument(
+		"--plan-memory-mode",
+		choices=["none", "linear", "reuse"],
+		default="none",
+		help="Static workspace memory planning mode (--kw-plan-memory=mode=...)",
+	)
 	args = parser.parse_args()
 
 	if not args.input_mlir.is_file():
@@ -326,7 +345,7 @@ def main() -> int:
 		verbose=args.verbose,
 	)
 
-	# 第 2 步：解析第 1 层 IR，仅打包存活的权重并写出 weights.bin + weights.json。
+	# 第 2 步：解析第 1 层 IR，仅打包存活的权重并先写出 weights.bin（weights.json 需等显存规划结束后生成）。
 	kw_ir_text = kw_ir_path.read_text(encoding="utf-8")
 	inputs_meta, outputs_meta, weights_meta = parse_kw_ir_metadata(kw_ir_text)
 	manifest_weights, total_blob_bytes = pack_weights(
@@ -336,8 +355,32 @@ def main() -> int:
 		out_dir=out_dir,
 	)
 
+	# 第 3 步：统一执行 kw -> kw_rt -> PlanMemoryPass 并产出 model.kw_rt.mlir，
+	# 确保 weights.json、Dump IR 与最终 model.so 来自完全同一份规划结果。
+	run_cmd(
+		[
+			kw_opt,
+			str(kw_ir_path),
+			"--kw-lower-to-rt",
+			f"--kw-plan-memory=mode={args.plan_memory_mode}",
+			"-o",
+			str(kw_rt_ir_path),
+		],
+		verbose=args.verbose,
+	)
+	kw_rt_text = kw_rt_ir_path.read_text(encoding="utf-8")
+	workspace_bytes, dynamic_allocs = parse_kw_rt_workspace_info(kw_rt_text)
+	if args.plan_memory_mode != "none" and dynamic_allocs != 0:
+		raise RuntimeError(
+			f"Static memory plan mode '{args.plan_memory_mode}' left {dynamic_allocs} dynamic kw_rt.alloc op(s)"
+		)
+
 	manifest = {
 		"version": 1,
+		"abi_version": KW_ABI_VERSION,
+		"memory_plan_mode": args.plan_memory_mode,
+		"workspace_bytes": workspace_bytes,
+		"dynamic_allocs": dynamic_allocs,
 		"bin_file": "weights.bin",
 		"total_bytes": total_blob_bytes,
 		"inputs": inputs_meta,
@@ -349,23 +392,11 @@ def main() -> int:
 		encoding="utf-8",
 	)
 
-	# 第 3 步：第 1 层 kw -> 第 2 层 kw_rt -> 第 3 层 LLVM Dialect。
-	if args.dump_ir_dir is not None or args.keep_temps:
-		run_cmd(
-			[kw_opt, str(kw_ir_path), "--kw-lower-to-rt", "-o", str(kw_rt_ir_path)],
-			verbose=args.verbose,
-		)
-		run_cmd(
-			[kw_opt, str(kw_rt_ir_path), "--kw-lower-to-llvm", "-o", str(llvm_mlir_path)],
-			verbose=args.verbose,
-		)
-	else:
-		run_cmd(
-			[kw_opt, str(kw_ir_path), "--kw-lower-to-rt", "--kw-lower-to-llvm", "-o", str(llvm_mlir_path)],
-			verbose=args.verbose,
-		)
-
-	# 第 4 步：LLVM Dialect -> 标准 LLVM IR (.ll)。
+	# 第 4 步：从同一份 model.kw_rt.mlir 降级到 LLVM Dialect，再翻译为标准 LLVM IR (.ll)。
+	run_cmd(
+		[kw_opt, str(kw_rt_ir_path), "--kw-lower-to-llvm", "-o", str(llvm_mlir_path)],
+		verbose=args.verbose,
+	)
 	run_cmd(
 		[mlir_translate, "--mlir-to-llvmir", str(llvm_mlir_path), "-o", str(ll_path)],
 		verbose=args.verbose,
@@ -409,7 +440,8 @@ def main() -> int:
 	print(
 		f"[kwc] Built {so_path} "
 		f"(inputs={len(inputs_meta)}, outputs={len(outputs_meta)}, "
-		f"weights={len(manifest_weights)}, weights_bin={total_blob_bytes} B)"
+		f"weights={len(manifest_weights)}, weights_bin={total_blob_bytes} B, "
+		f"plan={args.plan_memory_mode}, workspace={workspace_bytes} B, dyn_allocs={dynamic_allocs})"
 	)
 	return 0
 

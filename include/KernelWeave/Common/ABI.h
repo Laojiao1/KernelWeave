@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+// V3 将 model.so 入口由 6 参数升级为 8 参数（新增 workspace 与 workspace_bytes），二进制不兼容，需显式校验版本。
+#define KW_ABI_VERSION 2
+
 // 所有 C ABI 接口统一返回 int32_t 错误码，0 表示成功，非 0 表示具体错误类别。
 typedef enum KwStatus {
     KW_OK = 0,
@@ -69,9 +72,12 @@ int32_t kw_rt_cast(const KwTensorDesc* input, const KwTensorDesc* output, void* 
 int32_t kw_rt_bias_relu(const KwTensorDesc* input, const KwTensorDesc* bias, const KwTensorDesc* output, void* stream);
 
 // 4. model.so 导出的统一推理入口签名（采用数组传参，后续多输入模型无需重编 kw-run）
+// V3 起在 stream 前新增调用方预分配并持有的 workspace 裸指针与字节容量。
 typedef int32_t (*KwModelForwardFn)(const KwTensorDesc* inputs, int32_t num_inputs,
                                     const KwTensorDesc* outputs, int32_t num_outputs,
-                                    const KwWeightTable* weights, void* stream);
+                                    const KwWeightTable* weights, 
+                                    void* workspace, int64_t workspace_bytes,
+                                    void* stream);
 
 #ifdef __cplusplus
 }  // extern "C"

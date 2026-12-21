@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
 	mlir::kw::registerDispatchGemmPass();
 
 	mlir::kw::registerLowerKWToKWRTPass();
+	mlir::kw::registerPlanMemoryPass();
 	mlir::kw::registerLowerKWRTToLLVMPass();
 
 	return mlir::asMainReturnCode(

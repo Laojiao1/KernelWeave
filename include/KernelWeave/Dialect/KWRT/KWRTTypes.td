@@ -29,5 +29,11 @@ def KWRT_StreamType : KWRT_Type<"Stream", "stream"> {
 	let summary = "Opaque handle to caller-provided CUDA stream";
 }
 
+// 4. 调用方预分配的静态 Workspace 基址句柄：对应 C ABI 的 void* workspace。
+// IR 文本形态：!kw_rt.workspace
+def KWRT_WorkspaceType : KWRT_Type<"Workspace", "workspace"> {
+	let summary = "Opaque handle to caller-provided static workspace base pointer";
+}
+
 
 #endif // KERNELWEAVE_DIALECT_KWRT_KWRTTYPES_TD

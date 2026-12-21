@@ -8,7 +8,7 @@
 
 #include "KernelWeave/Dialect/KWRT/KWRTDialect.cpp.inc"
 
-// 展开 3 个自定义 Type 的存储类、get() 与自动生成的 generatedTypeParser/Printer。
+// 展开自定义 Type 的存储类、get() 与自动生成的 generatedTypeParser/Printer。
 #define GET_TYPEDEF_CLASSES
 #include "KernelWeave/Dialect/KWRT/KWRTTypes.cpp.inc"
 

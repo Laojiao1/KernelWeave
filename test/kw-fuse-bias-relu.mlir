@@ -15,6 +15,7 @@ module {
 	// RT-SAME: %[[X:[a-zA-Z0-9_]+]]: !kw_rt.buffer<tensor<128x256xf32>>,
 	// RT-SAME: %[[OUT:[a-zA-Z0-9_]+]]: !kw_rt.buffer<tensor<128x256xf16>>,
 	// RT-SAME: %[[WT:[a-zA-Z0-9_]+]]: !kw_rt.weight_table,
+	// RT-SAME: %[[WS:[a-zA-Z0-9_]+]]: !kw_rt.workspace,
 	// RT-SAME: %[[ST:[a-zA-Z0-9_]+]]: !kw_rt.stream) -> i32
 	// RT: %[[B:[a-zA-Z0-9_]+]] = kw_rt.get_weight %[[WT]] {name = "b"} : (!kw_rt.weight_table) -> <tensor<256xf32>>
 	// RT: %[[TMP:[a-zA-Z0-9_]+]] = kw_rt.alloc %[[ST]] : (!kw_rt.stream) -> <tensor<128x256xf32>>
@@ -89,6 +90,7 @@ module {
 	// RT-SAME: %[[X:[a-zA-Z0-9_]+]]: !kw_rt.buffer<tensor<37x259xf32>>,
 	// RT-SAME: %[[OUT:[a-zA-Z0-9_]+]]: !kw_rt.buffer<tensor<37x259xf32>>,
 	// RT-SAME: %[[WT:[a-zA-Z0-9_]+]]: !kw_rt.weight_table,
+	// RT-SAME: %[[WS:[a-zA-Z0-9_]+]]: !kw_rt.workspace,
 	// RT-SAME: %[[ST:[a-zA-Z0-9_]+]]: !kw_rt.stream) -> i32
 	// RT-NOT: kw_rt.alloc
 	// RT: %[[B:[a-zA-Z0-9_]+]] = kw_rt.get_weight %[[WT]] {name = "b"} : (!kw_rt.weight_table) -> <tensor<259xf32>>
