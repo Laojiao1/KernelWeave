@@ -98,10 +98,12 @@ struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
 		Type wtTy = kw_rt::WeightTableType::get(getContext());
 		Type wsTy = kw_rt::WorkspaceType::get(getContext());
 		Type stTy = kw_rt::StreamType::get(getContext());
-		sigConv.addInputs(wtTy);
+
+		sigConv.addInputs(wtTy); // sigConv 用于同步调整函数体入口基本块参数
 		sigConv.addInputs(wsTy);
 		sigConv.addInputs(stTy);
-		newInputs.push_back(wtTy);
+
+		newInputs.push_back(wtTy); // newInputs 用于构造新的函数类型
 		newInputs.push_back(wsTy);
 		newInputs.push_back(stTy);
 

@@ -189,19 +189,6 @@ class KwModelRunner:
 		]
 		self._forward_fn.restype = ctypes.c_int32
 
-		# 3. 加载 model.so（通过内置 RPATH 自动定位 libkernelweave_cuda_rt.so）并绑定 C 入口签名。
-		self._lib = ctypes.CDLL(str(so_path), mode=ctypes.RTLD_LOCAL)
-		self._forward_fn = self._lib.kw_model_forward
-		self._forward_fn.argtypes = [
-			ctypes.POINTER(KwTensorDesc),
-			ctypes.c_int32,
-			ctypes.POINTER(KwTensorDesc),
-			ctypes.c_int32,
-			ctypes.POINTER(KwWeightTable),
-			ctypes.c_void_p,
-		]
-		self._forward_fn.restype = ctypes.c_int32
-
 	def _validate_tensor(self, tensor: torch.Tensor, spec: Dict[str, object], role: str) -> None:
 		if not isinstance(tensor, torch.Tensor):
 			raise TypeError(f"[kw_py_runner] {role} must be a torch.Tensor, got {type(tensor).__name__}")

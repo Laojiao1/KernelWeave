@@ -15,7 +15,7 @@ KW_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(KW_ROOT))
 
 from frontend.export_fx import export_fx_to_kw  # noqa: E402
-from tools.kw_py_runner import KwModelRunner, KwTensorDesc, _make_tensor_desc  # noqa: E402
+from tools.kw_py_runner import KwModelRunner, KwTensorDesc, KwWeightTable, _make_tensor_desc  # noqa: E402
 
 
 WORK_ROOT = KW_ROOT / "build" / "e2e" / "v3_1_workspace"
@@ -96,6 +96,14 @@ def test_fp16_mlp_memory_plan_modes() -> pathlib.Path:
 		print(f"[PASS] manifest[{mode}] ws={exp_ws} B dyn_allocs={exp_dyn}")
 
 		runner = KwModelRunner(pkg_dir, device="cuda")
+		# 校验构造函数最终生效的 ctypes 签名，防止重复绑定覆盖回旧版 6 参数 ABI。
+		assert runner._forward_fn.argtypes == [
+			ctypes.POINTER(KwTensorDesc), ctypes.c_int32,
+			ctypes.POINTER(KwTensorDesc), ctypes.c_int32,
+			ctypes.POINTER(KwWeightTable),
+			ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+		], f"Unexpected argtypes: {runner._forward_fn.argtypes}"
+		assert runner._forward_fn.restype is ctypes.c_int32
 		outputs[mode] = runner.run(x)
 
 	assert_bit_exact("fp16_mlp_128 linear vs none", outputs["linear"], outputs["none"])

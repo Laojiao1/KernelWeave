@@ -346,13 +346,14 @@ struct RTWorkspaceViewLowering : public OpConversionPattern<kw_rt::WorkspaceView
 	LogicalResult matchAndRewrite(kw_rt::WorkspaceViewOp op, OpAdaptor adaptor,
 		ConversionPatternRewriter &rewriter) const override {
 		const int64_t offset = op.getOffset();
+		// 先处理偏移为 0 的情况
 		if (offset == 0) {
 			rewriter.replaceOp(op, adaptor.getWorkspace());
 			return success();
 		}
-		auto ptrTy = LLVM::LLVMPointerType::get(getContext());
-		auto i8Ty = rewriter.getI8Type();
-		auto i64Ty = rewriter.getI64Type();
+		auto ptrTy = LLVM::LLVMPointerType::get(getContext()); // 计算结果的类型
+		auto i8Ty = rewriter.getI8Type(); // 决定每向前移动一个单位，要跨过多少字节
+		auto i64Ty = rewriter.getI64Type(); // 偏移值类型
 		// MLIR 18 的 GEPArg 常量构造只接受 int32_t；传 i64 Value 既无截断风险又支持 >2 GiB 偏移。
 		Value vOffset = rewriter.create<LLVM::ConstantOp>(op.getLoc(), i64Ty, offset);
 		Value slicePtr = rewriter.create<LLVM::GEPOp>(
@@ -702,9 +703,10 @@ struct LowerKWRTToLLVMPass
 			int32_t numIn = llvm::cast<IntegerAttr>(entryFunc->getAttr("kw.num_inputs")).getInt();
 			int32_t numOut = llvm::cast<IntegerAttr>(entryFunc->getAttr("kw.num_outputs")).getInt();
 			int64_t reqWsBytes = 0;
-			if (auto wsAttr = entryFunc->getAttr("kw.workspace_bytes")) {
-				reqWsBytes = llvm::cast<IntegerAttr>(wsAttr).getInt();
-				entryFunc->removeAttr("kw.workspace_bytes");
+			// 将函数降级到 LLVM Dialect 时，把这个属性从原函数透传给新函数
+			if (auto wsAttr = entryFunc->getAttr("kw.workspace_bytes")) { 
+				reqWsBytes = llvm::cast<IntegerAttr>(wsAttr).getInt(); // 生成外部入口之前，将属性读入
+				entryFunc->removeAttr("kw.workspace_bytes"); // 从内部函数上删除临时属性
 			}
 			// 清理内部临时属性，保证 mlir-translate 导出 LLVM IR 时无未知属性警告
 			entryFunc->removeAttr("kw.num_inputs");

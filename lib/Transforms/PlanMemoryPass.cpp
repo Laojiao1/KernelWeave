@@ -53,38 +53,40 @@ struct ActiveAlloc {
 
 // 阶段 1：收集 alloc/dealloc 并基于实际最后一次 SSA 使用者计算闭区间 [birth, death]。
 // 全程不硬编码具体计算算子名，新算子只要遵守 DPS 与显式 alloc 约定即可直接复用。
-static LogicalResult analyzeBufferLifetimes(func::FuncOp funcOp,
+static LogicalResult analyzeBufferLifetimes(func::FuncOp funcOp, // 待分析的函数
 	Value &wsArg,
 	SmallVectorImpl<kw_rt::AllocOp> &allocOps,
 	SmallVectorImpl<kw_rt::DeallocOp> &deallocOps,
 	SmallVectorImpl<BufferLifetime> &lifetimes) {
+	// 基本块检查：要求单基本块，因为当前的生命周期分析算法准备直接使用 IR 中的 Operation 顺序来表示时间
 	if (funcOp.getBody().getBlocks().size() != 1)
 		return funcOp.emitOpError("kw-plan-memory requires a single-block function");
 
 	Block &entry = funcOp.getBody().front();
+	// 获取 workspace 参数
 	if (entry.getNumArguments() < 3 ||
 		!llvm::isa<kw_rt::WorkspaceType>(entry.getArgument(entry.getNumArguments() - 2).getType())) {
 		return funcOp.emitOpError("expected !kw_rt.workspace argument at position N-2");
 	}
 	wsArg = entry.getArgument(entry.getNumArguments() - 2);
 
-	llvm::DenseMap<Operation *, int64_t> opIndex;
+	llvm::DenseMap<Operation *, int64_t> opIndex; // 哈希映射：operation -> 它在基本块中的位置，用于快速判断缓冲使用者的位置
 	int64_t idx = 0;
 	for (Operation &op : entry.getOperations()) {
 		// 第一版仅支持扁平单基本块；遇到含嵌套 Region 的控制流直接 Fail-Fast。
 		if (op.getNumRegions() > 0)
 			return op.emitOpError("nested regions are not supported by kw-plan-memory");
-		opIndex[&op] = idx++;
+		opIndex[&op] = idx++; // 对每条 Operation 编号
 		if (auto allocOp = llvm::dyn_cast<kw_rt::AllocOp>(&op)) {
-			allocOps.push_back(allocOp);
+			allocOps.push_back(allocOp); // 收集所有 alloc
 		} else if (auto deallocOp = llvm::dyn_cast<kw_rt::DeallocOp>(&op)) {
-			deallocOps.push_back(deallocOp);
+			deallocOps.push_back(deallocOp); // 收集所有 dealloc
 		}
-	}
+	} // 到这里，编译期已经直到需要规划哪几个缓冲，以及整个函数中每一个操作的位置
 
 	lifetimes.reserve(allocOps.size());
 	for (kw_rt::AllocOp allocOp : allocOps) {
-		RankedTensorType tensorTy = allocOp.getResult().getType().getTensorType();
+		RankedTensorType tensorTy = allocOp.getResult().getType().getTensorType(); // 获取类型信息
 		if (!tensorTy || !tensorTy.hasStaticShape())
 			return allocOp.emitOpError("allocated buffer must have a static shape");
 		for (int64_t dim : tensorTy.getShape()) {
@@ -94,12 +96,12 @@ static LogicalResult analyzeBufferLifetimes(func::FuncOp funcOp,
 		if (!tensorTy.getElementType().isF32() && !tensorTy.getElementType().isF16())
 			return allocOp.emitOpError("allocated buffer only supports f32 or f16 element types");
 
-		const int64_t birth = opIndex[allocOp.getOperation()];
-		int64_t death = birth;
+		const int64_t birth = opIndex[allocOp.getOperation()]; // 根据之前的哈希表，找到对应的 opIndex，即为 birth
+		int64_t death = birth; // 初始化 death，后续不断更新
 
-		for (OpOperand &use : allocOp.getResult().getUses()) {
-			Operation *user = use.getOwner();
-			// 严禁把 V1/V2 插在 return 前的 kw_rt.dealloc 当作死亡时间，否则复用率归零。
+		for (OpOperand &use : allocOp.getResult().getUses()) { // getUses() 返回 Operand 使用关系，每个 Operand 描述某个 Operation 的某个操作数位置对应当前 Value 的引用
+			Operation *user = use.getOwner(); // 从具体的操作数位置找到拥有它的 Operation，后续可以通过 user 找到该使用者位于整个函数的位置
+			// 不要把 V1/V2 插在 return 前的 kw_rt.dealloc 当作死亡时间，否则复用率归零
 			if (llvm::isa<kw_rt::DeallocOp>(user))
 				continue;
 			if (user->getBlock() != &entry)
@@ -116,6 +118,7 @@ static LogicalResult analyzeBufferLifetimes(func::FuncOp funcOp,
 			death = std::max(death, opIndex[user]);
 		}
 
+		// 保存缓冲大小与生命周期
 		lifetimes.push_back(BufferLifetime{
 			computeAlignedBufferBytes(tensorTy), birth, death
 		});
@@ -146,17 +149,17 @@ static void releaseToFreeList(SmallVectorImpl<FreeBlock> &freeList, int64_t offs
 		++pos;
 	freeList.insert(freeList.begin() + pos, FreeBlock{offset, size});
 
-	// 先尝试与前驱合并（合并后下标保持在合并块上）。
+	// 先尝试与前驱合并（合并后下标保持在合并块上）
 	if (pos > 0) {
 		FreeBlock &prev = freeList[pos - 1];
 		FreeBlock &cur = freeList[pos];
 		if (prev.offset + prev.size == cur.offset) {
-			prev.size += cur.size;
-			freeList.erase(freeList.begin() + pos);
+			prev.size += cur.size; // 合并大小
+			freeList.erase(freeList.begin() + pos); // 删除后一条记录
 			--pos;
 		}
 	}
-	// 再尝试与后继合并。
+	// 再尝试与后继合并
 	if (pos + 1 < freeList.size()) {
 		FreeBlock &cur = freeList[pos];
 		FreeBlock &next = freeList[pos + 1];
@@ -172,29 +175,30 @@ static PlanResult planReuseFirstFit(ArrayRef<BufferLifetime> lifetimes) {
 	PlanResult result;
 	result.offsets.reserve(lifetimes.size());
 
-	SmallVector<ActiveAlloc> active;
-	SmallVector<FreeBlock> freeList;
-	int64_t highWaterMark = 0;
+	SmallVector<ActiveAlloc> active; // 记录缓冲占用情况，以及生命周期
+	SmallVector<FreeBlock> freeList; // 记录哪些空间还能用
+	int64_t highWaterMark = 0; // 记录整块 workspace 至少要覆盖到哪里
 
-	for (const BufferLifetime &buf : lifetimes) {
+	for (const BufferLifetime &buf : lifetimes) { // buf 是本轮即将分配的新缓冲
 		// 严格不重叠条件：只有 birth_new > death_old（即 a.death < buf.birth）才允许回收复用。
 		size_t i = 0;
 		while (i < active.size()) {
 			if (active[i].death < buf.birth) {
-				releaseToFreeList(freeList, active[i].offset, active[i].size);
-				active.erase(active.begin() + i);
+				releaseToFreeList(freeList, active[i].offset, active[i].size); // 回收旧缓冲，并尝试相邻合并
+				active.erase(active.begin() + i); // 从活跃数组中移除这项记录
 			} else {
-				++i;
+				++i; // 只有当前元素继续保留时，才递增
 			}
 		}
 
+		// 回收完成后，开始为当前缓冲寻找地址：first-fit
 		int64_t assignedOffset = -1;
 		for (size_t f = 0; f < freeList.size(); ++f) {
 			if (freeList[f].size >= buf.sizeBytes) {
 				assignedOffset = freeList[f].offset;
-				if (freeList[f].size == buf.sizeBytes) {
+				if (freeList[f].size == buf.sizeBytes) { // 大小刚好相等，直接整块取走
 					freeList.erase(freeList.begin() + f);
-				} else {
+				} else { // 空闲块更大，从低地址一端取走需要的部分，将剩余部分的起点向后移动，同时减少剩余容量
 					freeList[f].offset += buf.sizeBytes;
 					freeList[f].size -= buf.sizeBytes;
 				}
@@ -202,21 +206,22 @@ static PlanResult planReuseFirstFit(ArrayRef<BufferLifetime> lifetimes) {
 			}
 		}
 
+		// 如果没找到空闲块
 		if (assignedOffset < 0) {
-			// 若最后一个空闲块恰好贴紧当前高水位线，则从其起点直接向上延伸，避免白白浪费尾部空洞。
+			// 如果最后一块空间不够大，但恰好位于整个 workspace 最末尾，就只补上缺少的部分
 			if (!freeList.empty() &&
 				freeList.back().offset + freeList.back().size == highWaterMark) {
 				assignedOffset = freeList.back().offset;
 				freeList.pop_back();
 				highWaterMark = assignedOffset + buf.sizeBytes;
-			} else {
+			} else { // 从 highWaterMark 往后放，然后增加整个缓冲的大小
 				assignedOffset = highWaterMark;
 				highWaterMark += buf.sizeBytes;
 			}
 		}
 
-		result.offsets.push_back(assignedOffset);
-		active.push_back(ActiveAlloc{assignedOffset, buf.sizeBytes, buf.death});
+		result.offsets.push_back(assignedOffset); // 记录 offsets
+		active.push_back(ActiveAlloc{assignedOffset, buf.sizeBytes, buf.death}); // 更新新缓冲
 	}
 
 	result.totalWorkspaceBytes = highWaterMark;
@@ -237,11 +242,11 @@ static void rewriteFunctionWithWorkspace(func::FuncOp funcOp,
 		kw_rt::AllocOp allocOp = allocOps[i];
 		OpBuilder builder(allocOp);
 		auto viewOp = builder.create<kw_rt::WorkspaceViewOp>(
-			allocOp.getLoc(),
-			allocOp.getResult().getType(),
-			wsArg,
-			builder.getI64IntegerAttr(plan.offsets[i]));
-		allocOp.getResult().replaceAllUsesWith(viewOp.getResult());
+			allocOp.getLoc(), // 原 alloc 的位置信息
+			allocOp.getResult().getType(), // 缓冲类型
+			wsArg, // 作为整块 workspace 的基地址
+			builder.getI64IntegerAttr(plan.offsets[i])); // 将 c++ 中的字节偏移转换成 MLIR 整数属性
+		allocOp.getResult().replaceAllUsesWith(viewOp.getResult()); // 将新引用替换掉旧引用
 		allocOp.erase();
 	}
 
