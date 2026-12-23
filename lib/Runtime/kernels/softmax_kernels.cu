@@ -54,6 +54,8 @@ __global__ void softmax_block_kernel(const scalar_t* __restrict__ input,
 		__syncthreads();
 	}
 	const float row_max = sdata[0];
+	// 等待全 Block 线程把 row_max 读入各自寄存器，防止线程 0 在其他 Warp 读完前覆写 sdata[0] 引发 WAR 竞争。
+	__syncthreads();
 
 	// 第 2 趟读取：FP32 累加 exp(x - row_max) 求行和。
 	float thread_sum = 0.0f;
