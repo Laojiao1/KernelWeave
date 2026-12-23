@@ -13,6 +13,7 @@
 #include "llvm/ADT/StringSet.h"
 
 #include <string>
+#include <cmath>
 #include <utility>
 
 namespace mlir::kw {
@@ -36,6 +37,16 @@ struct PrepackWeightsPass
 		llvm::cl::init(::kw::GemmDispatchConfig{}.small_tile_dim_limit)
 	};
 
+	Option<std::string> gemmPolicy{*this, "gemm-policy",
+		llvm::cl::desc("GEMM dispatch score policy: work, linear-util, or power-util"),
+		llvm::cl::init(::kw::gemmPolicyName(::kw::GemmDispatchConfig{}.policy))
+	};
+
+	Option<double> gemmUtilAlpha{*this, "gemm-util-alpha",
+		llvm::cl::desc("Exponent alpha for power-util GEMM policy (must be finite and >= 0)"),
+		llvm::cl::init(::kw::GemmDispatchConfig{}.util_alpha)
+	};
+
 	StringRef getArgument() const final {
 		return "kw-prepack-weights";
 	}
@@ -51,6 +62,22 @@ struct PrepackWeightsPass
 		::kw::GemmDispatchConfig cfg; // 本次优化使用的GEMM策略配置
 		cfg.min_wmma_work = minWmmaWork;
 		cfg.small_tile_dim_limit = smallTileDimLimit;
+
+		// Fail-Fast 校验
+		if (!::kw::parseGemmPolicy(gemmPolicy.c_str(), cfg.policy)) {
+			module.emitError("unsupported gemm-policy '")
+				<< gemmPolicy << "', expected work, linear-util, or power-util";
+			signalPassFailure();
+			return;
+		}
+
+		if (!std::isfinite(gemmUtilAlpha) || gemmUtilAlpha < 0.0) {
+			module.emitError("gemm-util-alpha must be a finite non-negative number, got ")
+				<< gemmUtilAlpha;
+			signalPassFailure();
+			return;
+		}
+		cfg.util_alpha = gemmUtilAlpha;
 
 		// 1. 建立模块顶层权重查找表
 		llvm::DenseMap<StringRef, WeightOp> weightByName; 

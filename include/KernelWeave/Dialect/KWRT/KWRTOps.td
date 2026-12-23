@@ -194,4 +194,19 @@ def KWRT_SoftmaxOp : KWRT_Op<"softmax"> {
 		"`(` type($input) `,` type($dst) `,` type($stream) `)`";
 }
 
+// DPS 风格融合偏置加法、ReLU 与 F32->F16 缩窄转换：直接写入 dst 缓冲（对应 kw_rt_bias_relu_cast）。
+// 注意：向 dst 显存写入具有副作用，严禁标注 Pure。
+def KWRT_BiasReluCastOp : KWRT_Op<"bias_relu_cast"> {
+	let summary = "Launch fused runtime bias_relu_cast kernel writing f16 output into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$input,
+		KWRT_BufferType:$bias,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream
+	);
+	let assemblyFormat =
+		"$input `,` $bias `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($input) `,` type($bias) `,` type($dst) `,` type($stream) `)`";
+}
+
 #endif // KERNELWEAVE_DIALECT_KWRT_KWRTOPS_TD

@@ -5,6 +5,9 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 
+#include <cmath>
+#include <string>
+
 namespace mlir::kw {
 namespace {
 
@@ -25,6 +28,16 @@ struct DispatchGemmPass : public PassWrapper<DispatchGemmPass, OperationPass<Mod
 		llvm::cl::init(::kw::GemmDispatchConfig{}.small_tile_dim_limit)
 	};
 
+	Option<std::string> gemmPolicy{*this, "gemm-policy",
+		llvm::cl::desc("GEMM dispatch score policy: work, linear-util, or power-util"),
+		llvm::cl::init(::kw::gemmPolicyName(::kw::GemmDispatchConfig{}.policy))
+	};
+
+	Option<double> gemmUtilAlpha{*this, "gemm-util-alpha",
+		llvm::cl::desc("Exponent alpha for power-util GEMM policy (must be finite and >= 0)"),
+		llvm::cl::init(::kw::GemmDispatchConfig{}.util_alpha)
+	};
+
 	StringRef getArgument() const final { 
 		return "kw-dispatch-gemm"; 
 	}
@@ -37,6 +50,22 @@ struct DispatchGemmPass : public PassWrapper<DispatchGemmPass, OperationPass<Mod
 		::kw::GemmDispatchConfig cfg;
 		cfg.min_wmma_work = minWmmaWork;
 		cfg.small_tile_dim_limit = smallTileDimLimit;
+
+		// 解析与 Fail-Fast 校验
+		ModuleOp module = getOperation();
+		if (!::kw::parseGemmPolicy(gemmPolicy.c_str(), cfg.policy)) {
+			module.emitError("unsupported gemm-policy '")
+				<< gemmPolicy << "', expected work, linear-util, or power-util";
+			signalPassFailure();
+			return;
+		}
+		if (!std::isfinite(gemmUtilAlpha) || gemmUtilAlpha < 0.0) {
+			module.emitError("gemm-util-alpha must be a finite non-negative number, got ")
+				<< gemmUtilAlpha;
+			signalPassFailure();
+			return;
+		}
+		cfg.util_alpha = gemmUtilAlpha;
 
 		getOperation().walk([&](MatMulOp op) { // MLIR 内置的递归遍历器，自动检查回调 Lambda 的参数类型 MatMulOp
 			// 仅对 auto 节点自动填充，保留手工显式指定的 candidate 便于消融实验

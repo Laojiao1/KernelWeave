@@ -268,6 +268,8 @@ def main() -> int:
 	parser.add_argument("--runtime-dir", type=pathlib.Path, default=kw_root / "build" / "runtime", help="Directory containing libkernelweave_cuda_rt.so")
 	parser.add_argument("--min-wmma-work", type=int, default=None, help="Override --kw-dispatch-gemm min-wmma-work threshold")
 	parser.add_argument("--small-tile-dim-limit", type=int, default=None, help="Override --kw-dispatch-gemm small-tile-dim-limit")
+	parser.add_argument("--gemm-policy", choices=["work", "linear-util", "power-util"], default=None, help="Override GEMM dispatch score policy passed to prepack and dispatch passes")
+	parser.add_argument("--gemm-util-alpha", type=float, default=None, help="Override exponent alpha for --gemm-policy=power-util")
 	parser.add_argument("--keep-temps", action="store_true", help="Keep intermediate .mlir/.ll/.o files in out-dir")
 	parser.add_argument("--verbose", action="store_true", help="Print executed toolchain commands")
 	parser.add_argument("--prepack", dest="prepack", action="store_true", help="Enable compile-time FP16 weight prepacking (--kw-prepack-weights)")
@@ -278,6 +280,11 @@ def main() -> int:
 	parser.add_argument("--no-fuse-bias-relu", dest="fuse_bias_relu", action="store_false",
 		help="Disable BiasAdd+ReLU graph fusion (default)")
 	parser.set_defaults(fuse_bias_relu=False)
+	parser.add_argument("--fuse-bias-relu-cast", dest="fuse_bias_relu_cast", action="store_true",
+		help="Enable BiasRelu+Cast(f32->f16) graph fusion (--kw-fuse-bias-relu-cast)")
+	parser.add_argument("--no-fuse-bias-relu-cast", dest="fuse_bias_relu_cast", action="store_false",
+		help="Disable BiasRelu+Cast(f32->f16) graph fusion (default)")
+	parser.set_defaults(fuse_bias_relu_cast=False)
 	parser.add_argument("--fuse-silu-mul", dest="fuse_silu_mul", action="store_true",
 		help="Enable SiLU+Mul graph fusion (--kw-fuse-silu-mul)")
 	parser.add_argument("--no-fuse-silu-mul", dest="fuse_silu_mul", action="store_false",
@@ -327,6 +334,10 @@ def main() -> int:
 		policy_opts.append(f"min-wmma-work={args.min_wmma_work}")
 	if args.small_tile_dim_limit is not None:
 		policy_opts.append(f"small-tile-dim-limit={args.small_tile_dim_limit}")
+	if args.gemm_policy is not None:
+		policy_opts.append(f"gemm-policy={args.gemm_policy}")
+	if args.gemm_util_alpha is not None:
+		policy_opts.append(f"gemm-util-alpha={args.gemm_util_alpha}")
 
 	dispatch_flag = "--kw-dispatch-gemm"
 	if policy_opts:
@@ -343,6 +354,8 @@ def main() -> int:
 		mid_passes.append("--symbol-dce")
 	if args.fuse_bias_relu:
 		mid_passes.append("--kw-fuse-bias-relu")
+	if args.fuse_bias_relu_cast:
+		mid_passes.append("--kw-fuse-bias-relu-cast")
 	if args.fuse_silu_mul:
 		mid_passes.append("--kw-fuse-silu-mul")
 	mid_passes.append(dispatch_flag)

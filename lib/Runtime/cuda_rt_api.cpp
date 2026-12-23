@@ -229,6 +229,37 @@ int32_t kw_rt_bias_relu(const KwTensorDesc* input, const KwTensorDesc* bias, con
 		"launch_bias_relu_fp32");
 }
 
+int32_t kw_rt_bias_relu_cast(const KwTensorDesc* input, const KwTensorDesc* bias,
+	const KwTensorDesc* output, void* stream) {
+	if (!is_contiguous(input) || !is_contiguous(bias) || !is_contiguous(output)) {
+		return KW_ERR_INVALID_ARG;
+	}
+	if (input->rank != 2 || bias->rank != 1 || output->rank != 2)
+		return KW_ERR_INVALID_ARG;
+	if (input->sizes[0] != output->sizes[0] || input->sizes[1] != output->sizes[1] ||
+		bias->sizes[0] != input->sizes[1]) {
+		return KW_ERR_INVALID_ARG;
+	}
+	// 内核形参 M / N 使用 int，提前拦截超出 int 上限的尺寸避免静默截断。
+	if (input->sizes[0] > std::numeric_limits<int>::max() ||
+		input->sizes[1] > std::numeric_limits<int>::max()) {
+		return KW_ERR_INVALID_ARG;
+	}
+	if (input->dtype != KW_F32 || bias->dtype != KW_F32 || output->dtype != KW_F16) {
+		return KW_ERR_UNSUPPORTED;
+	}
+
+	return check_cuda(
+		kw::runtime::launch_bias_relu_cast_f32_to_f16(
+			static_cast<const float*>(input->data),
+			static_cast<const float*>(bias->data),
+			output->data,
+			static_cast<int>(input->sizes[0]),
+			static_cast<int>(input->sizes[1]),
+			static_cast<cudaStream_t>(stream)),
+		"launch_bias_relu_cast_f32_to_f16");
+}
+
 int32_t kw_rt_silu(const KwTensorDesc* input, const KwTensorDesc* output, void* stream) {
 	int64_t total = 0;
 	if (int32_t err = validate_same_shape_f32_unary(input, output, total); err != KW_OK) {

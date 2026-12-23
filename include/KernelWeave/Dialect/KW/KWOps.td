@@ -171,4 +171,18 @@ def KW_SoftmaxOp : KW_Op<"softmax", [Pure]> {
 	let hasVerifier = 1;
 }
 
+// 14. 融合按列偏置加法、ReLU 与 F32->F16 缩窄转换：output = f16(max(input + bias, 0))。
+// 图层仍为纯值语义，标注 Pure 便于后续 CSE/DCE 自动清理。
+def KW_BiasReluCastOp : KW_Op<"bias_relu_cast", [Pure]> {
+	let summary = "Fused column bias add, ReLU, and f32-to-f16 cast";
+	let arguments = (ins
+		KW_Tensor:$input,
+		KW_Tensor:$bias
+	);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat =
+		"$input `,` $bias attr-dict `:` `(` type($input) `,` type($bias) `)` `->` type($result)";
+	let hasVerifier = 1;
+}
+
 #endif // KERNELWEAVE_DIALECT_KW_KWOPS_TD

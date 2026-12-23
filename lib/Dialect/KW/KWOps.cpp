@@ -329,4 +329,25 @@ LogicalResult SoftmaxOp::verify() {
 	return success();
 }
 
+LogicalResult BiasReluCastOp::verify() {
+	auto inType = llvm::cast<RankedTensorType>(getInput().getType());
+	auto biasType = llvm::cast<RankedTensorType>(getBias().getType());
+	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
+	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(biasType) ||
+		!isStaticPositiveTensor(resType))
+		return emitOpError("operands and result must have static positive dimensions");
+	if (inType.getRank() != 2 || biasType.getRank() != 1 || resType.getRank() != 2)
+		return emitOpError("expected 2D input, 1D bias, and 2D result");
+	if (inType.getShape() != resType.getShape())
+		return emitOpError("result shape must match input shape");
+	if (biasType.getDimSize(0) != inType.getDimSize(1))
+		return emitOpError("bias length ") << biasType.getDimSize(0)
+			<< " does not match input columns " << inType.getDimSize(1);
+	// 当前融合内核严格只实现 f32 输入/偏置累加后缩窄写出 f16，编译期直接拦截其他精度组合。
+	if (!inType.getElementType().isF32() || !biasType.getElementType().isF32() ||
+		!resType.getElementType().isF16())
+		return emitOpError("requires f32 input/bias and f16 result");
+	return success();
+}
+
 } // namespace mlir::kw

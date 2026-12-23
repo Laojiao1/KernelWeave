@@ -337,7 +337,7 @@ void runAutoPrepackOddMlpCase(const fs::path& kw_root) {
 		"\"" + (kw_root / "examples" / "06_mlp_2layer_odd_fp16_nk.mlir").string() + "\" "
 		"--weights-dir \"" + raw_dir.string() + "\" "
 		"--out-dir \"" + pkg_dir.string() + "\" "
-		"--dump-ir-dir \"" + ir_dir.string() + "\" --prepack");
+		"--dump-ir-dir \"" + ir_dir.string() + "\" --prepack --gemm-policy=work");
 
 	// 校验同模型混合决策：第 1 层 @w1_kn + wmma_64_general，第 2 层保留 @w2 + tiled。
 	std::string kw_ir = readText(ir_dir / "06_mlp_2layer_odd_fp16_nk.kw.mlir");

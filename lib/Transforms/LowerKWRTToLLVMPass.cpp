@@ -579,6 +579,27 @@ struct RTBiasReluLowering : public OpConversionPattern<kw_rt::BiasReluOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
+// kw_rt.bias_relu_cast -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_bias_relu_cast
+struct RTBiasReluCastLowering : public OpConversionPattern<kw_rt::BiasReluCastOp> {
+	RTBiasReluCastLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::BiasReluCastOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto inTy = llvm::cast<kw_rt::BufferType>(op.getInput().getType()).getTensorType();
+		auto biasTy = llvm::cast<kw_rt::BufferType>(op.getBias().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+		emitBinaryTensorCall(op, adaptor.getInput(), inTy, adaptor.getBias(), biasTy,
+			adaptor.getDst(), dstTy, adaptor.getStream(), "kw_rt_bias_relu_cast",
+			statusSlots, rewriter);
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
 // kw_rt.silu -> 栈打包 2 个 KwTensorDesc + llvm.call @kw_rt_silu
 struct RTSiluLowering : public OpConversionPattern<kw_rt::SiluOp> {
 	RTSiluLowering(TypeConverter &tc, MLIRContext *ctx,
@@ -817,7 +838,8 @@ struct LowerKWRTToLLVMPass
 		patterns.add<
 			ReturnToLLVMLowering, RTGetWeightLowering, RTAllocLowering,RTDeallocLowering, 
 			RTGemmLowering, RTBiasAddLowering, RTReluLowering, RTCastLowering, RTBiasReluLowering,
-			RTSiluLowering, RTMulLowering, RTAddLowering, RTSiluMulLowering, RTSoftmaxLowering
+			RTBiasReluCastLowering, RTSiluLowering, RTMulLowering, RTAddLowering, 
+			RTSiluMulLowering, RTSoftmaxLowering
 			>(typeConverter, ctx, statusSlots);
 
 		// 跑全量转换 applyFullConversion，失败就标记 Pass 失败并提前返回

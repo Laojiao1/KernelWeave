@@ -44,6 +44,9 @@ cudaError_t launch_silu_mul_fp32(const float* gate, const float* up, float* outp
 cudaError_t launch_softmax(const void* input, void* output,
 	KwDType dtype, int M, int N, cudaStream_t stream);
 
+cudaError_t launch_bias_relu_cast_f32_to_f16(const float* input, const float* bias,
+	void* output, int M, int N, cudaStream_t stream);
+
 }  // namespace kw::runtime
 
 #endif  // KERNELWEAVE_RUNTIME_KERNELS_H

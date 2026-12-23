@@ -70,6 +70,7 @@ int32_t kw_rt_bias_add(const KwTensorDesc* input, const KwTensorDesc* bias,
 int32_t kw_rt_relu(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_cast(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_bias_relu(const KwTensorDesc* input, const KwTensorDesc* bias, const KwTensorDesc* output, void* stream);
+int32_t kw_rt_bias_relu_cast(const KwTensorDesc* input, const KwTensorDesc* bias, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_silu(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_mul(const KwTensorDesc* lhs, const KwTensorDesc* rhs, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_add(const KwTensorDesc* lhs, const KwTensorDesc* rhs, const KwTensorDesc* output, void* stream);

@@ -262,6 +262,29 @@ struct BiasReluOpLowering : public OpConversionPattern<BiasReluOp> {
 	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
 };
 
+// kw.bias_relu_cast -> [kw_rt.alloc] + kw_rt.bias_relu_cast
+struct BiasReluCastOpLowering : public OpConversionPattern<BiasReluCastOp> {
+	BiasReluCastOpLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
+		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
+
+	LogicalResult matchAndRewrite(BiasReluCastOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto funcOp = op->getParentOfType<func::FuncOp>();
+		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		Value stream = getStreamArg(op->getBlock());
+
+		rewriter.create<kw_rt::BiasReluCastOp>(
+			op.getLoc(), adaptor.getInput(), adaptor.getBias(), dst, stream);
+		rewriter.replaceOp(op, dst);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
+};
+
 // kw.silu -> [kw_rt.alloc] + kw_rt.silu
 struct SiluOpLowering : public OpConversionPattern<SiluOp> {
 	SiluOpLowering(TypeConverter &tc, MLIRContext *ctx,
@@ -449,7 +472,7 @@ struct LowerKWToKWRTPass
 					// 只有当算子存在，结果只被 return 用了一次，且属于以下三个算子时候：
 					if (defOp && defOp->hasOneUse() && 
 					llvm::isa<
-					MatMulOp, BiasAddOp, ReluOp, CastOp, BiasReluOp, 
+					MatMulOp, BiasAddOp, ReluOp, CastOp, BiasReluOp, BiasReluCastOp,
 					SiluOp, MulOp, AddOp, SiluMulOp, SoftmaxOp
 					>(defOp)) {
 						info.directOutputSlot[defOp] = idx; // 将结果直接写进第 idx 个输出缓冲 %out_idx，不造中间 buffer
@@ -492,7 +515,7 @@ struct LowerKWToKWRTPass
 		patterns.add<FuncOpLowering>(typeConverter, ctx, funcInfoMap);
 		patterns.add<
 			MatMulOpLowering, BiasAddOpLowering, ReluOpLowering, 
-			CastOpLowering, BiasReluOpLowering, SiluOpLowering, 
+			CastOpLowering, BiasReluOpLowering, BiasReluCastOpLowering, SiluOpLowering, 
 			MulOpLowering, AddOpLowering, SiluMulOpLowering, 
 			SoftmaxOpLowering, ReturnOpLowering
 			>(typeConverter, ctx, funcInfoMap);

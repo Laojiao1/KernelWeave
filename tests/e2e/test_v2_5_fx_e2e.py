@@ -4,6 +4,7 @@
 import pathlib
 import subprocess
 import sys
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -26,6 +27,7 @@ def compile_with_kwc(
 	ir_dir: pathlib.Path,
 	prepack: bool = True,
 	fuse: bool = True,
+	gemm_policy: Optional[str] = None,
 ) -> None:
 	# 经 scripts/01_env.sh 隔离 Conda 环境变量后调用系统 python3 跑 kwc.py，确保编译器链路始终干净。
 	cmd = [
@@ -40,6 +42,8 @@ def compile_with_kwc(
 		"--prepack" if prepack else "--no-prepack",
 		"--fuse-bias-relu" if fuse else "--no-fuse-bias-relu",
 	]
+	if gemm_policy is not None:
+		cmd.append(f"--gemm-policy={gemm_policy}")
 	proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 	if proc.returncode != 0:
 		raise RuntimeError(
@@ -138,7 +142,7 @@ def test_fp16_odd_mlp_mixed_decision() -> None:
 	mlir_path, raw_dir = export_fx_to_kw(model, x, case_dir / "fx_out")
 	pkg_dir = case_dir / "pkg"
 	ir_dir = case_dir / "ir"
-	compile_with_kwc(mlir_path, raw_dir, pkg_dir, ir_dir, prepack=True, fuse=True)
+	compile_with_kwc(mlir_path, raw_dir, pkg_dir, ir_dir, prepack=True, fuse=True, gemm_policy="work")
 
 	rt_ir = (ir_dir / "model.kw_rt.mlir").read_text(encoding="utf-8")
 	assert 'candidate = "wmma_64_general"' in rt_ir, "Layer 1 should pick wmma_64_general"

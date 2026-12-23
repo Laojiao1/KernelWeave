@@ -45,15 +45,28 @@ __global__ void cast_f16_to_f32_kernel(const half* __restrict__ input, float* __
 
 __global__ void bias_relu_fp32_kernel(const float* __restrict__ input, const float* __restrict__ bias,
     float* __restrict__ output, int M, int N) {
-        const int64_t total = static_cast<int64_t>(M) * N;
-        const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-        if (idx < total) {
-            // 沿用 bias_add + relu 的计算表达式，保证正常有限输入下融合前后逐位一致，同时将中间结果 v 留在线程寄存器内，省一次全局显存读写
-            const int col = static_cast<int>(idx % N);
-            const float v = input[idx] + bias[col];
-            output[idx] = v > 0.0f ? v : 0.0f;
-        }
-    }
+	const int64_t total = static_cast<int64_t>(M) * N;
+	const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < total) {
+		// 沿用 bias_add + relu 的计算表达式，保证正常有限输入下融合前后逐位一致，同时将中间结果 v 留在线程寄存器内，省一次全局显存读写
+		const int col = static_cast<int>(idx % N);
+		const float v = input[idx] + bias[col];
+		output[idx] = v > 0.0f ? v : 0.0f;
+	}
+}
+
+__global__ void bias_relu_cast_f32_to_f16_kernel(const float* __restrict__ input,
+	const float* __restrict__ bias, half* __restrict__ output, int M, int N) {
+	const int64_t total = static_cast<int64_t>(M) * N;
+	const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < total) {
+		// 严格沿用 bias_relu_fp32_kernel + cast_f32_to_f16_kernel 的表达式，保证有限输入下逐位一致。
+		// 中间 FP32 结果 v 留在线程寄存器内，直接缩窄为 half 写出，省掉一整块 FP32 全局显存读写。
+		const int col = static_cast<int>(idx % N);
+		const float v = input[idx] + bias[col];
+		output[idx] = __float2half(v > 0.0f ? v : 0.0f);
+	}
+}
 
 // 与未融合 silu 共用同一计算表达式，确保融合内核 silu_mul 在有限输入下逐位一致。
 __device__ __forceinline__ float silu_eval(float x) {
@@ -141,6 +154,17 @@ cudaError_t launch_bias_relu_fp32(const float* input, const float* bias, float* 
         const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
         bias_relu_fp32_kernel<<<blocks, kThreads, 0, stream>>>(input, bias, output, M, N);
         return cudaGetLastError();
+}
+
+cudaError_t launch_bias_relu_cast_f32_to_f16(const float* input, const float* bias,
+	void* output, int M, int N, cudaStream_t stream) {
+	const int64_t total = static_cast<int64_t>(M) * N;
+	if (total == 0)
+		return cudaSuccess;
+	const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
+	bias_relu_cast_f32_to_f16_kernel<<<blocks, kThreads, 0, stream>>>(
+		input, bias, static_cast<half*>(output), M, N);
+	return cudaGetLastError();
 }
 
 cudaError_t launch_silu_fp32(const float* input, float* output,
