@@ -262,6 +262,119 @@ struct BiasReluOpLowering : public OpConversionPattern<BiasReluOp> {
 	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
 };
 
+// kw.silu -> [kw_rt.alloc] + kw_rt.silu
+struct SiluOpLowering : public OpConversionPattern<SiluOp> {
+	SiluOpLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
+		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
+
+	LogicalResult matchAndRewrite(SiluOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto funcOp = op->getParentOfType<func::FuncOp>();
+		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		Value stream = getStreamArg(op->getBlock());
+
+		rewriter.create<kw_rt::SiluOp>(op.getLoc(), adaptor.getInput(), dst, stream);
+		rewriter.replaceOp(op, dst);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
+};
+
+// kw.mul -> [kw_rt.alloc] + kw_rt.mul
+struct MulOpLowering : public OpConversionPattern<MulOp> {
+	MulOpLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
+		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
+
+	LogicalResult matchAndRewrite(MulOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto funcOp = op->getParentOfType<func::FuncOp>();
+		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		Value stream = getStreamArg(op->getBlock());
+
+		rewriter.create<kw_rt::MulOp>(
+			op.getLoc(), adaptor.getLhs(), adaptor.getRhs(), dst, stream);
+		rewriter.replaceOp(op, dst);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
+};
+
+// kw.add -> [kw_rt.alloc] + kw_rt.add
+struct AddOpLowering : public OpConversionPattern<AddOp> {
+	AddOpLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
+		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
+
+	LogicalResult matchAndRewrite(AddOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto funcOp = op->getParentOfType<func::FuncOp>();
+		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		Value stream = getStreamArg(op->getBlock());
+
+		rewriter.create<kw_rt::AddOp>(
+			op.getLoc(), adaptor.getLhs(), adaptor.getRhs(), dst, stream);
+		rewriter.replaceOp(op, dst);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
+};
+
+// kw.silu_mul -> [kw_rt.alloc] + kw_rt.silu_mul
+struct SiluMulOpLowering : public OpConversionPattern<SiluMulOp> {
+	SiluMulOpLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
+		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
+
+	LogicalResult matchAndRewrite(SiluMulOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto funcOp = op->getParentOfType<func::FuncOp>();
+		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		Value stream = getStreamArg(op->getBlock());
+
+		rewriter.create<kw_rt::SiluMulOp>(
+			op.getLoc(), adaptor.getGate(), adaptor.getUp(), dst, stream);
+		rewriter.replaceOp(op, dst);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
+};
+
+// kw.softmax -> [kw_rt.alloc] + kw_rt.softmax
+struct SoftmaxOpLowering : public OpConversionPattern<SoftmaxOp> {
+	SoftmaxOpLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
+		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
+
+	LogicalResult matchAndRewrite(SoftmaxOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto funcOp = op->getParentOfType<func::FuncOp>();
+		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		Value stream = getStreamArg(op->getBlock());
+
+		rewriter.create<kw_rt::SoftmaxOp>(op.getLoc(), adaptor.getInput(), dst, stream);
+		rewriter.replaceOp(op, dst);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
+};
+
 // func.return %y -> func.return %c0_i32（状态码 0）
 struct ReturnOpLowering : public OpConversionPattern<func::ReturnOp> {
 	ReturnOpLowering(TypeConverter &tc, MLIRContext *ctx,
@@ -335,7 +448,10 @@ struct LowerKWToKWRTPass
 					Operation *defOp = operand.getDefiningOp();
 					// 只有当算子存在，结果只被 return 用了一次，且属于以下三个算子时候：
 					if (defOp && defOp->hasOneUse() && 
-					llvm::isa<MatMulOp, BiasAddOp, ReluOp, CastOp, BiasReluOp>(defOp)) {
+					llvm::isa<
+					MatMulOp, BiasAddOp, ReluOp, CastOp, BiasReluOp, 
+					SiluOp, MulOp, AddOp, SiluMulOp, SoftmaxOp
+					>(defOp)) {
 						info.directOutputSlot[defOp] = idx; // 将结果直接写进第 idx 个输出缓冲 %out_idx，不造中间 buffer
 					}
 				}
@@ -374,8 +490,11 @@ struct LowerKWToKWRTPass
 		RewritePatternSet patterns(ctx); // 收集所有改写规则的容器
 		patterns.add<WeightOpLowering, GetWeightOpLowering>(typeConverter, ctx);
 		patterns.add<FuncOpLowering>(typeConverter, ctx, funcInfoMap);
-		patterns.add<MatMulOpLowering, BiasAddOpLowering, ReluOpLowering, 
-			CastOpLowering, BiasReluOpLowering, ReturnOpLowering
+		patterns.add<
+			MatMulOpLowering, BiasAddOpLowering, ReluOpLowering, 
+			CastOpLowering, BiasReluOpLowering, SiluOpLowering, 
+			MulOpLowering, AddOpLowering, SiluMulOpLowering, 
+			SoftmaxOpLowering, ReturnOpLowering
 			>(typeConverter, ctx, funcInfoMap);
 
 		// 如果在转换的过程中遇到不合法的算子没被改掉、或者某个 Pattern 返回 failure()

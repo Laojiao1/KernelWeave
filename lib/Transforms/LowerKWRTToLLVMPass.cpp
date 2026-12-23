@@ -154,6 +154,48 @@ static void accumulateStatus(OpBuilder &builder, Location loc, const llvm::Dense
 	builder.create<LLVM::StoreOp>(loc, next, slot);
 }
 
+// 通用辅助：为一元 DPS 算子打包 2 个 KwTensorDesc 并调用对应 kw_rt_* C 接口。
+static void emitUnaryTensorCall(Operation *op, Value inPtr, RankedTensorType inTy,
+	Value dstPtr, RankedTensorType dstTy, Value streamPtr, StringRef calleeName,
+	const llvm::DenseMap<Operation *, Value> &statusSlots,
+	ConversionPatternRewriter &rewriter) {
+	Location loc = op->getLoc();
+	ModuleOp module = op->getParentOfType<ModuleOp>();
+	auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
+	auto i32Ty = rewriter.getI32Type();
+
+	Value descIn = emitTensorDescOnStack(rewriter, loc, inPtr, inTy);
+	Value descDst = emitTensorDescOnStack(rewriter, loc, dstPtr, dstTy);
+
+	LLVM::LLVMFuncOp callee = getOrDeclareExternFunc(
+		module, rewriter, loc, calleeName, i32Ty, {ptrTy, ptrTy, ptrTy});
+	auto call = rewriter.create<LLVM::CallOp>(
+		loc, callee, ValueRange{descIn, descDst, streamPtr});
+	accumulateStatus(rewriter, loc, statusSlots, op, call.getResult());
+}
+
+// 通用辅助：为二元 DPS 算子打包 3 个 KwTensorDesc 并调用对应 kw_rt_* C 接口。
+static void emitBinaryTensorCall(Operation *op, Value lhsPtr, RankedTensorType lhsTy,
+	Value rhsPtr, RankedTensorType rhsTy, Value dstPtr, RankedTensorType dstTy,
+	Value streamPtr, StringRef calleeName,
+	const llvm::DenseMap<Operation *, Value> &statusSlots,
+	ConversionPatternRewriter &rewriter) {
+	Location loc = op->getLoc();
+	ModuleOp module = op->getParentOfType<ModuleOp>();
+	auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
+	auto i32Ty = rewriter.getI32Type();
+
+	Value descLhs = emitTensorDescOnStack(rewriter, loc, lhsPtr, lhsTy);
+	Value descRhs = emitTensorDescOnStack(rewriter, loc, rhsPtr, rhsTy);
+	Value descDst = emitTensorDescOnStack(rewriter, loc, dstPtr, dstTy);
+
+	LLVM::LLVMFuncOp callee = getOrDeclareExternFunc(
+		module, rewriter, loc, calleeName, i32Ty, {ptrTy, ptrTy, ptrTy, ptrTy});
+	auto call = rewriter.create<LLVM::CallOp>(
+		loc, callee, ValueRange{descLhs, descRhs, descDst, streamPtr});
+	accumulateStatus(rewriter, loc, statusSlots, op, call.getResult());
+}
+
 // 将 func.func 转为内部 llvm.func，并在入口块顶部插入 %status_slot = alloca i32 初始为 0
 struct FuncToLLVMLowering : public OpConversionPattern<func::FuncOp> {
 	FuncToLLVMLowering(TypeConverter &tc, MLIRContext *ctx, llvm::DenseMap<Operation *, Value> &slots)
@@ -537,6 +579,104 @@ struct RTBiasReluLowering : public OpConversionPattern<kw_rt::BiasReluOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
+// kw_rt.silu -> 栈打包 2 个 KwTensorDesc + llvm.call @kw_rt_silu
+struct RTSiluLowering : public OpConversionPattern<kw_rt::SiluOp> {
+	RTSiluLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::SiluOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto inTy = llvm::cast<kw_rt::BufferType>(op.getInput().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+		emitUnaryTensorCall(op, adaptor.getInput(), inTy, adaptor.getDst(), dstTy,
+			adaptor.getStream(), "kw_rt_silu", statusSlots, rewriter);
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
+// kw_rt.mul -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_mul
+struct RTMulLowering : public OpConversionPattern<kw_rt::MulOp> {
+	RTMulLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::MulOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto lhsTy = llvm::cast<kw_rt::BufferType>(op.getLhs().getType()).getTensorType();
+		auto rhsTy = llvm::cast<kw_rt::BufferType>(op.getRhs().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+		emitBinaryTensorCall(op, adaptor.getLhs(), lhsTy, adaptor.getRhs(), rhsTy,
+			adaptor.getDst(), dstTy, adaptor.getStream(), "kw_rt_mul", statusSlots, rewriter);
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
+// kw_rt.add -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_add
+struct RTAddLowering : public OpConversionPattern<kw_rt::AddOp> {
+	RTAddLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::AddOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto lhsTy = llvm::cast<kw_rt::BufferType>(op.getLhs().getType()).getTensorType();
+		auto rhsTy = llvm::cast<kw_rt::BufferType>(op.getRhs().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+		emitBinaryTensorCall(op, adaptor.getLhs(), lhsTy, adaptor.getRhs(), rhsTy,
+			adaptor.getDst(), dstTy, adaptor.getStream(), "kw_rt_add", statusSlots, rewriter);
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
+// kw_rt.silu_mul -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_silu_mul
+struct RTSiluMulLowering : public OpConversionPattern<kw_rt::SiluMulOp> {
+	RTSiluMulLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::SiluMulOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto gateTy = llvm::cast<kw_rt::BufferType>(op.getGate().getType()).getTensorType();
+		auto upTy = llvm::cast<kw_rt::BufferType>(op.getUp().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+		emitBinaryTensorCall(op, adaptor.getGate(), gateTy, adaptor.getUp(), upTy,
+			adaptor.getDst(), dstTy, adaptor.getStream(), "kw_rt_silu_mul", statusSlots, rewriter);
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
+// kw_rt.softmax -> 栈打包 2 个 KwTensorDesc + llvm.call @kw_rt_softmax
+struct RTSoftmaxLowering : public OpConversionPattern<kw_rt::SoftmaxOp> {
+	RTSoftmaxLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::SoftmaxOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto inTy = llvm::cast<kw_rt::BufferType>(op.getInput().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+		emitUnaryTensorCall(op, adaptor.getInput(), inTy, adaptor.getDst(), dstTy,
+			adaptor.getStream(), "kw_rt_softmax", statusSlots, rewriter);
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
 // 生成 model.so 对外唯一导出的 C 入口：
 //   int32_t kw_model_forward(const KwTensorDesc* inputs, int32_t num_inputs,
 //                            const KwTensorDesc* outputs, int32_t num_outputs,
@@ -674,9 +814,10 @@ struct LowerKWRTToLLVMPass
 		RewritePatternSet patterns(ctx);
 		patterns.add<FuncToLLVMLowering>(typeConverter, ctx, statusSlots); // func.func -> llvm.func
 		patterns.add<ArithConstantLowering, RTWorkspaceViewLowering>(typeConverter, ctx); // arith.constant -> LLVM::ConstantOp
-		patterns.add<ReturnToLLVMLowering, 
-			RTGetWeightLowering, RTAllocLowering,RTDeallocLowering, 
-			RTGemmLowering, RTBiasAddLowering, RTReluLowering, RTCastLowering, RTBiasReluLowering
+		patterns.add<
+			ReturnToLLVMLowering, RTGetWeightLowering, RTAllocLowering,RTDeallocLowering, 
+			RTGemmLowering, RTBiasAddLowering, RTReluLowering, RTCastLowering, RTBiasReluLowering,
+			RTSiluLowering, RTMulLowering, RTAddLowering, RTSiluMulLowering, RTSoftmaxLowering
 			>(typeConverter, ctx, statusSlots);
 
 		// 跑全量转换 applyFullConversion，失败就标记 Pass 失败并提前返回

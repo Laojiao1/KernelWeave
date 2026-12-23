@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 
 namespace {
@@ -26,6 +27,38 @@ int32_t check_cuda(cudaError_t err, const char* op_name) {
     if (err == cudaSuccess) return KW_OK;
     std::fprintf(stderr, "[KernelWeave RT] %s failed: %s\n", op_name, cudaGetErrorString(err));
     return KW_ERR_CUDA;
+}
+
+int32_t validate_same_shape_f32_unary(const KwTensorDesc* input, const KwTensorDesc* output,
+	int64_t& total) {
+	if (!is_contiguous(input) || !is_contiguous(output)) return KW_ERR_INVALID_ARG;
+	if (input->rank != output->rank) return KW_ERR_INVALID_ARG;
+	total = 1;
+	for (int i = 0; i < input->rank; ++i) {
+		if (input->sizes[i] != output->sizes[i]) return KW_ERR_INVALID_ARG;
+		total *= input->sizes[i];
+	}
+	if (input->dtype != KW_F32 || output->dtype != KW_F32) return KW_ERR_UNSUPPORTED;
+	return KW_OK;
+}
+
+int32_t validate_same_shape_f32_binary(const KwTensorDesc* lhs, const KwTensorDesc* rhs,
+	const KwTensorDesc* output, int64_t& total) {
+	if (!is_contiguous(lhs) || !is_contiguous(rhs) || !is_contiguous(output)) {
+		return KW_ERR_INVALID_ARG;
+	}
+	if (lhs->rank != rhs->rank || lhs->rank != output->rank) return KW_ERR_INVALID_ARG;
+	total = 1;
+	for (int i = 0; i < lhs->rank; ++i) {
+		if (lhs->sizes[i] != rhs->sizes[i] || lhs->sizes[i] != output->sizes[i]) {
+			return KW_ERR_INVALID_ARG;
+		}
+		total *= lhs->sizes[i];
+	}
+	if (lhs->dtype != KW_F32 || rhs->dtype != KW_F32 || output->dtype != KW_F32) {
+		return KW_ERR_UNSUPPORTED;
+	}
+	return KW_OK;
 }
 
 }  // namespace
@@ -194,6 +227,88 @@ int32_t kw_rt_bias_relu(const KwTensorDesc* input, const KwTensorDesc* bias, con
 			static_cast<int>(input->sizes[0]), static_cast<int>(input->sizes[1]),
 			static_cast<cudaStream_t>(stream)),
 		"launch_bias_relu_fp32");
+}
+
+int32_t kw_rt_silu(const KwTensorDesc* input, const KwTensorDesc* output, void* stream) {
+	int64_t total = 0;
+	if (int32_t err = validate_same_shape_f32_unary(input, output, total); err != KW_OK) {
+		return err;
+	}
+	return check_cuda(
+		kw::runtime::launch_silu_fp32(
+			static_cast<const float*>(input->data),
+			static_cast<float*>(output->data),
+			total, static_cast<cudaStream_t>(stream)),
+		"launch_silu_fp32");
+}
+
+int32_t kw_rt_mul(const KwTensorDesc* lhs, const KwTensorDesc* rhs,
+	const KwTensorDesc* output, void* stream) {
+	int64_t total = 0;
+	if (int32_t err = validate_same_shape_f32_binary(lhs, rhs, output, total); err != KW_OK) {
+		return err;
+	}
+	return check_cuda(
+		kw::runtime::launch_mul_fp32(
+			static_cast<const float*>(lhs->data),
+			static_cast<const float*>(rhs->data),
+			static_cast<float*>(output->data),
+			total, static_cast<cudaStream_t>(stream)),
+		"launch_mul_fp32");
+}
+
+int32_t kw_rt_add(const KwTensorDesc* lhs, const KwTensorDesc* rhs,
+	const KwTensorDesc* output, void* stream) {
+	int64_t total = 0;
+	if (int32_t err = validate_same_shape_f32_binary(lhs, rhs, output, total); err != KW_OK) {
+		return err;
+	}
+	return check_cuda(
+		kw::runtime::launch_add_fp32(
+			static_cast<const float*>(lhs->data),
+			static_cast<const float*>(rhs->data),
+			static_cast<float*>(output->data),
+			total, static_cast<cudaStream_t>(stream)),
+		"launch_add_fp32");
+}
+
+int32_t kw_rt_silu_mul(const KwTensorDesc* gate, const KwTensorDesc* up,
+	const KwTensorDesc* output, void* stream) {
+	int64_t total = 0;
+	if (int32_t err = validate_same_shape_f32_binary(gate, up, output, total); err != KW_OK) {
+		return err;
+	}
+	return check_cuda(
+		kw::runtime::launch_silu_mul_fp32(
+			static_cast<const float*>(gate->data),
+			static_cast<const float*>(up->data),
+			static_cast<float*>(output->data),
+			total, static_cast<cudaStream_t>(stream)),
+		"launch_silu_mul_fp32");
+}
+
+int32_t kw_rt_softmax(const KwTensorDesc* input, const KwTensorDesc* output, void* stream) {
+	if (!is_contiguous(input) || !is_contiguous(output)) return KW_ERR_INVALID_ARG;
+	if (input->rank != 2 || output->rank != 2) return KW_ERR_INVALID_ARG;
+	if (input->sizes[0] != output->sizes[0] || input->sizes[1] != output->sizes[1]) {
+		return KW_ERR_INVALID_ARG;
+	}
+	// CUDA grid.x 与 Kernel 形参均使用 int，提前拦截超出范围的 M / N。
+	if (input->sizes[0] > std::numeric_limits<int>::max() ||
+		input->sizes[1] > std::numeric_limits<int>::max()) {
+		return KW_ERR_INVALID_ARG;
+	}
+	const bool dtype_ok = (input->dtype == KW_F32 || input->dtype == KW_F16);
+	if (!dtype_ok || output->dtype != input->dtype) return KW_ERR_UNSUPPORTED;
+
+	return check_cuda(
+		kw::runtime::launch_softmax(
+			input->data, output->data,
+			static_cast<KwDType>(input->dtype),
+			static_cast<int>(input->sizes[0]),
+			static_cast<int>(input->sizes[1]),
+			static_cast<cudaStream_t>(stream)),
+		"launch_softmax");
 }
 
 }  // extern "C"

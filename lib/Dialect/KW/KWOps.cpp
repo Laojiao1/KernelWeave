@@ -21,6 +21,36 @@ bool isStaticPositiveTensor(RankedTensorType type) {
 	return true;
 }
 
+// 复用校验：FP32 一元逐元素算子（rank 1..4 对齐 KwTensorDesc ABI，静态正维度）。
+LogicalResult verifyF32ElemwiseUnary(Operation *op, RankedTensorType inType, RankedTensorType resType) {
+	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(resType))
+		return op->emitOpError("input and result must have static positive dimensions");
+	if (inType.getRank() < 1 || inType.getRank() > 4)
+		return op->emitOpError("rank must be between 1 and 4 to match KwTensorDesc ABI, got ")
+			<< inType.getRank();
+	if (inType != resType)
+		return op->emitOpError("result type must match input type");
+	if (!inType.getElementType().isF32())
+		return op->emitOpError("currently only supports f32 tensors");
+	return success();
+}
+
+// 复用校验：FP32 二元逐元素算子（同 shape、同 dtype，拒绝隐式广播）。
+LogicalResult verifyF32ElemwiseBinary(Operation *op, RankedTensorType lhsType,
+	RankedTensorType rhsType, RankedTensorType resType) {
+	if (!isStaticPositiveTensor(lhsType) || !isStaticPositiveTensor(rhsType) ||
+		!isStaticPositiveTensor(resType))
+		return op->emitOpError("operands and result must have static positive dimensions");
+	if (lhsType.getRank() < 1 || lhsType.getRank() > 4)
+		return op->emitOpError("rank must be between 1 and 4 to match KwTensorDesc ABI, got ")
+			<< lhsType.getRank();
+	if (lhsType != rhsType || lhsType != resType)
+		return op->emitOpError("operands and result must have identical shape and element type");
+	if (!lhsType.getElementType().isF32())
+		return op->emitOpError("currently only supports f32 tensors");
+	return success();
+}
+
 // 连续两次 2D 转置互逆：kw.transpose(kw.transpose(%x)) -> %x。
 // 注意绝不手动 erase 内层 transpose，交由贪心改写驱动按剩余 SSA 使用计数安全处理。
 struct CancelDoubleTransposePattern : public OpRewritePattern<TransposeOp> {
@@ -253,6 +283,49 @@ LogicalResult BiasReluOp::verify() {
 	// 当前 CUDA Runtime 仅实现 FP32 逐元素/融合内核，编译期提前拦截非 f32 输入
 	if (!inType.getElementType().isF32())
 		return emitOpError("currently only supports f32 tensors");
+	return success();
+}
+
+LogicalResult SiluOp::verify() {
+	return verifyF32ElemwiseUnary(
+		getOperation(),
+		llvm::cast<RankedTensorType>(getInput().getType()),
+		llvm::cast<RankedTensorType>(getResult().getType()));
+}
+
+LogicalResult MulOp::verify() {
+	return verifyF32ElemwiseBinary(
+		getOperation(),
+		llvm::cast<RankedTensorType>(getLhs().getType()),
+		llvm::cast<RankedTensorType>(getRhs().getType()),
+		llvm::cast<RankedTensorType>(getResult().getType()));
+}
+
+LogicalResult AddOp::verify() {
+	return verifyF32ElemwiseBinary(
+		getOperation(),
+		llvm::cast<RankedTensorType>(getLhs().getType()),
+		llvm::cast<RankedTensorType>(getRhs().getType()),
+		llvm::cast<RankedTensorType>(getResult().getType()));
+}
+
+LogicalResult SiluMulOp::verify() {
+	return verifyF32ElemwiseBinary(
+		getOperation(),
+		llvm::cast<RankedTensorType>(getGate().getType()),
+		llvm::cast<RankedTensorType>(getUp().getType()),
+		llvm::cast<RankedTensorType>(getResult().getType()));
+}
+
+LogicalResult SoftmaxOp::verify() {
+	auto inType = llvm::cast<RankedTensorType>(getInput().getType());
+	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
+	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(resType))
+		return emitOpError("input and result must have static positive dimensions");
+	if (inType.getRank() != 2 || resType.getRank() != 2)
+		return emitOpError("expected 2D input and result for last-dim softmax");
+	if (inType != resType)
+		return emitOpError("result type must match input type");
 	return success();
 }
 

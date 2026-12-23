@@ -272,12 +272,17 @@ def main() -> int:
 	parser.add_argument("--verbose", action="store_true", help="Print executed toolchain commands")
 	parser.add_argument("--prepack", dest="prepack", action="store_true", help="Enable compile-time FP16 weight prepacking (--kw-prepack-weights)")
 	parser.add_argument("--no-prepack", dest="prepack", action="store_false", help="Disable compile-time FP16 weight prepacking (default)")
+	parser.set_defaults(prepack=False)
 	parser.add_argument("--fuse-bias-relu", dest="fuse_bias_relu", action="store_true",
 		help="Enable BiasAdd+ReLU graph fusion (--kw-fuse-bias-relu)")
 	parser.add_argument("--no-fuse-bias-relu", dest="fuse_bias_relu", action="store_false",
 		help="Disable BiasAdd+ReLU graph fusion (default)")
 	parser.set_defaults(fuse_bias_relu=False)
-	parser.set_defaults(prepack=False)
+	parser.add_argument("--fuse-silu-mul", dest="fuse_silu_mul", action="store_true",
+		help="Enable SiLU+Mul graph fusion (--kw-fuse-silu-mul)")
+	parser.add_argument("--no-fuse-silu-mul", dest="fuse_silu_mul", action="store_false",
+		help="Disable SiLU+Mul graph fusion (default)")
+	parser.set_defaults(fuse_silu_mul=False)
 	parser.add_argument("--dump-ir-dir", type=pathlib.Path, default=None, help="Dump exact pipeline .kw.mlir/.kw_rt.mlir/.ll into this directory")
 	parser.add_argument(
 		"--plan-memory-mode",
@@ -338,6 +343,8 @@ def main() -> int:
 		mid_passes.append("--symbol-dce")
 	if args.fuse_bias_relu:
 		mid_passes.append("--kw-fuse-bias-relu")
+	if args.fuse_silu_mul:
+		mid_passes.append("--kw-fuse-silu-mul")
 	mid_passes.append(dispatch_flag)
 
 	run_cmd(

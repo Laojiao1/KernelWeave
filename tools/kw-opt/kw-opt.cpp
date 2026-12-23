@@ -31,6 +31,8 @@ int main(int argc, char **argv) {
 	mlir::kw::registerVerifyGraphPass();
 	mlir::kw::registerPrepackWeightsPass();
 	mlir::kw::registerFuseBiasReluPass();
+	mlir::kw::registerFuseBiasReluPass();
+	mlir::kw::registerFuseSiluMulPass();
 	mlir::kw::registerDispatchGemmPass();
 
 	mlir::kw::registerLowerKWToKWRTPass();

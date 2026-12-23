@@ -2,6 +2,7 @@
 """KernelWeave 轻量 torch.fx 前端：将静态 PyTorch nn.Module 导出为 kw .mlir 与 weights_raw/*.bin。"""
 
 import pathlib
+import operator
 import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -73,6 +74,13 @@ def _extract_to_dtype(node: torch.fx.Node) -> Optional[torch.dtype]:
 			return arg
 	return None
 
+def _extract_softmax_args(node: torch.fx.Node) -> Tuple[Optional[int], Optional[torch.dtype]]:
+	"""从 F.softmax / torch.softmax / tensor.softmax 节点解析 dim 与可选 dtype 参数。"""
+	dim = node.kwargs.get("dim", None)
+	if dim is None and len(node.args) >= 2:
+		dim = node.args[1]
+	dtype = node.kwargs.get("dtype", None)
+	return dim, dtype
 
 def export_fx_to_kw(
 	model: nn.Module,
@@ -218,6 +226,69 @@ def export_fx_to_kw(
 		val_shape[node] = shape
 		val_dtype[node] = "f32"
 
+	def emit_silu(node: torch.fx.Node, in_node: torch.fx.Node) -> None:
+		in_ssa = val_ssa[in_node]
+		shape = list(val_shape[in_node])
+		in_dt = val_dtype[in_node]
+		# CUDA Runtime 当前仅实现 FP32 SiLU，若上游为 FP16 则显式升精度到 FP32。
+		in_ssa, in_dt = emit_cast_if_needed(in_ssa, shape, in_dt, "f32")
+		out_ssa = next_ssa("silu")
+		ty_str = format_tensor_type(shape, "f32")
+		body_lines.append(f"\t\t{out_ssa} = kw.silu {in_ssa} : {ty_str} -> {ty_str}")
+		val_ssa[node] = out_ssa
+		val_shape[node] = shape
+		val_dtype[node] = "f32"
+
+	def emit_binary_elemwise(
+		node: torch.fx.Node,
+		lhs_arg: Any,
+		rhs_arg: Any,
+		op_name: str,
+		ctx: str,
+	) -> None:
+		if not isinstance(lhs_arg, torch.fx.Node) or not isinstance(rhs_arg, torch.fx.Node):
+			raise ValueError(f"[export_fx] {ctx} requires two Tensor operands (scalar ops are unsupported)")
+		lhs_shape = list(val_shape[lhs_arg])
+		rhs_shape = list(val_shape[rhs_arg])
+		if lhs_shape != rhs_shape:
+			raise ValueError(
+				f"[export_fx] {ctx} does not support broadcasting: lhs={lhs_shape}, rhs={rhs_shape}"
+			)
+		# kw.mul 与 kw.add 约定在 FP32 域执行；FP16 残差输入会在此自动插入 kw.cast f16 -> f32。
+		lhs_ssa, _ = emit_cast_if_needed(val_ssa[lhs_arg], lhs_shape, val_dtype[lhs_arg], "f32")
+		rhs_ssa, _ = emit_cast_if_needed(val_ssa[rhs_arg], rhs_shape, val_dtype[rhs_arg], "f32")
+		out_ssa = next_ssa(op_name)
+		ty_str = format_tensor_type(lhs_shape, "f32")
+		body_lines.append(f"\t\t{out_ssa} = kw.{op_name} {lhs_ssa}, {rhs_ssa} : ({ty_str}, {ty_str}) -> {ty_str}")
+		val_ssa[node] = out_ssa
+		val_shape[node] = lhs_shape
+		val_dtype[node] = "f32"
+
+	def emit_softmax(
+		node: torch.fx.Node,
+		in_node: torch.fx.Node,
+		dim: Optional[int],
+		target_torch_dtype: Optional[torch.dtype],
+		ctx: str,
+	) -> None:
+		shape = list(val_shape[in_node])
+		if len(shape) != 2:
+			raise ValueError(f"[export_fx] {ctx} only supports 2D tensors, got shape {shape}")
+		# 仅支持沿最后一维（2D 张量下 dim=-1 或 dim=1）做行 Softmax，拒绝未显式指定或 dim=0。
+		if dim not in (-1, 1):
+			raise ValueError(f"[export_fx] {ctx} only supports last-dim (dim=-1 or 1), got dim={dim}")
+		in_ssa = val_ssa[in_node]
+		cur_dt = val_dtype[in_node]
+		if target_torch_dtype is not None:
+			_, dst_dt = validate_static_tensor_meta(shape, target_torch_dtype, ctx)
+			in_ssa, cur_dt = emit_cast_if_needed(in_ssa, shape, cur_dt, dst_dt)
+		out_ssa = next_ssa("softmax")
+		ty_str = format_tensor_type(shape, cur_dt)
+		body_lines.append(f"\t\t{out_ssa} = kw.softmax {in_ssa} : {ty_str} -> {ty_str}")
+		val_ssa[node] = out_ssa
+		val_shape[node] = shape
+		val_dtype[node] = cur_dt
+
 	arg_idx = 0
 	for node in gm.graph.nodes:
 		if node.op == "placeholder":
@@ -261,6 +332,16 @@ def export_fx_to_kw(
 				val_shape[node] = list(val_shape[in_node])
 				val_dtype[node] = val_dtype[in_node]
 
+			elif isinstance(submod, nn.SiLU):
+				if len(node.args) != 1 or not isinstance(node.args[0], torch.fx.Node):
+					raise ValueError(f"[export_fx] nn.SiLU '{node.target}' expects 1 tensor input")
+				emit_silu(node, node.args[0])
+
+			elif isinstance(submod, nn.Softmax):
+				if len(node.args) != 1 or not isinstance(node.args[0], torch.fx.Node):
+					raise ValueError(f"[export_fx] nn.Softmax '{node.target}' expects 1 tensor input")
+				emit_softmax(node, node.args[0], submod.dim, None, f"nn.Softmax '{node.target}'")
+
 			else:
 				raise NotImplementedError(
 					f"[export_fx] Unsupported nn.Module '{type(submod).__name__}' (target='{node.target}')"
@@ -269,6 +350,7 @@ def export_fx_to_kw(
 		elif node.op == "call_function":
 			if node.target in (F.relu, torch.relu):
 				emit_relu(node, node.args[0])
+
 			elif node.target in (F.linear, torch._C._nn.linear):
 				if len(node.args) < 2 or not isinstance(node.args[0], torch.fx.Node):
 					raise ValueError(f"[export_fx] linear op '{node.target}' expects (input, weight[, bias])")
@@ -285,6 +367,30 @@ def export_fx_to_kw(
 						raise ValueError(f"[export_fx] linear bias must come from get_attr, got {b_node}")
 					b_sym, b_tensor = attr_tensors[b_node]
 				emit_linear(node, in_node, w_sym, w_tensor, b_sym, b_tensor, str(node.name))
+
+			elif node.target is F.silu:
+				if len(node.args) < 1 or not isinstance(node.args[0], torch.fx.Node):
+					raise ValueError(f"[export_fx] F.silu '{node.name}' expects 1 tensor input")
+				emit_silu(node, node.args[0])
+
+			elif node.target in (operator.mul, torch.mul):
+				if len(node.args) < 2:
+					raise ValueError(f"[export_fx] mul '{node.name}' expects 2 operands")
+				emit_binary_elemwise(node, node.args[0], node.args[1], "mul", f"mul '{node.name}'")
+
+			elif node.target in (operator.add, torch.add):
+				if len(node.args) < 2:
+					raise ValueError(f"[export_fx] add '{node.name}' expects 2 operands")
+				if node.kwargs.get("alpha", 1) != 1:
+					raise ValueError(f"[export_fx] add '{node.name}' only supports alpha=1")
+				emit_binary_elemwise(node, node.args[0], node.args[1], "add", f"add '{node.name}'")
+
+			elif node.target in (F.softmax, torch.softmax):
+				if len(node.args) < 1 or not isinstance(node.args[0], torch.fx.Node):
+					raise ValueError(f"[export_fx] softmax '{node.name}' expects 1 tensor input")
+				dim, target_dt = _extract_softmax_args(node)
+				emit_softmax(node, node.args[0], dim, target_dt, f"softmax '{node.name}'")
+
 			else:
 				raise NotImplementedError(f"[export_fx] Unsupported function op: {node.target}")
 
@@ -293,9 +399,11 @@ def export_fx_to_kw(
 			if node.target == "half":
 				ssa, dt = emit_cast_if_needed(val_ssa[in_node], val_shape[in_node], val_dtype[in_node], "f16")
 				val_ssa[node], val_shape[node], val_dtype[node] = ssa, list(val_shape[in_node]), dt
+
 			elif node.target == "float":
 				ssa, dt = emit_cast_if_needed(val_ssa[in_node], val_shape[in_node], val_dtype[in_node], "f32")
 				val_ssa[node], val_shape[node], val_dtype[node] = ssa, list(val_shape[in_node]), dt
+
 			elif node.target == "to":
 				dst_torch_dt = _extract_to_dtype(node)
 				if dst_torch_dt is None:
@@ -310,8 +418,26 @@ def export_fx_to_kw(
 						val_ssa[in_node], val_shape[in_node], val_dtype[in_node], dst_kw_dt
 					)
 					val_ssa[node], val_shape[node], val_dtype[node] = ssa, list(val_shape[in_node]), dt
+					
 			elif node.target in ("relu", "relu_"):
 				emit_relu(node, in_node)
+
+			elif node.target == "mul":
+				if len(node.args) < 2:
+					raise ValueError(f"[export_fx] .mul() at '{node.name}' expects 1 argument")
+				emit_binary_elemwise(node, in_node, node.args[1], "mul", f".mul() at '{node.name}'")
+
+			elif node.target == "add":
+				if len(node.args) < 2:
+					raise ValueError(f"[export_fx] .add() at '{node.name}' expects 1 argument")
+				if node.kwargs.get("alpha", 1) != 1:
+					raise ValueError(f"[export_fx] .add() at '{node.name}' only supports alpha=1")
+				emit_binary_elemwise(node, in_node, node.args[1], "add", f".add() at '{node.name}'")
+
+			elif node.target == "softmax":
+				dim, target_dt = _extract_softmax_args(node)
+				emit_softmax(node, in_node, dim, target_dt, f".softmax() at '{node.name}'")
+
 			else:
 				raise NotImplementedError(f"[export_fx] Unsupported tensor method: .{node.target}()")
 

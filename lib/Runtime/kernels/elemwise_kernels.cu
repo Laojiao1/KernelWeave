@@ -1,5 +1,6 @@
 #include "kernels.h"
 #include <cuda_fp16.h>
+#include <cmath>
 
 namespace kw::runtime {
 namespace {
@@ -54,6 +55,44 @@ __global__ void bias_relu_fp32_kernel(const float* __restrict__ input, const flo
         }
     }
 
+// 与未融合 silu 共用同一计算表达式，确保融合内核 silu_mul 在有限输入下逐位一致。
+__device__ __forceinline__ float silu_eval(float x) {
+	return x / (1.0f + expf(-x));
+}
+
+__global__ void silu_fp32_kernel(const float* __restrict__ input, float* __restrict__ output,
+	int64_t total_elems) {
+	const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < total_elems) {
+		output[idx] = silu_eval(input[idx]);
+	}
+}
+
+__global__ void mul_fp32_kernel(const float* __restrict__ lhs, const float* __restrict__ rhs,
+	float* __restrict__ output, int64_t total_elems) {
+	const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < total_elems) {
+		output[idx] = lhs[idx] * rhs[idx];
+	}
+}
+
+__global__ void add_fp32_kernel(const float* __restrict__ lhs, const float* __restrict__ rhs,
+	float* __restrict__ output, int64_t total_elems) {
+	const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < total_elems) {
+		output[idx] = lhs[idx] + rhs[idx];
+	}
+}
+
+__global__ void silu_mul_fp32_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+	float* __restrict__ output, int64_t total_elems) {
+	const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < total_elems) {
+		// 中间结果 silu(gate) 留在线程寄存器内，省去一次全局显存写回与再读取。
+		output[idx] = silu_eval(gate[idx]) * up[idx];
+	}
+}
+
 }  // namespace
 
 cudaError_t launch_bias_add_fp32(const float* input, const float* bias, float* output,
@@ -102,6 +141,38 @@ cudaError_t launch_bias_relu_fp32(const float* input, const float* bias, float* 
         const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
         bias_relu_fp32_kernel<<<blocks, kThreads, 0, stream>>>(input, bias, output, M, N);
         return cudaGetLastError();
-    }
+}
+
+cudaError_t launch_silu_fp32(const float* input, float* output,
+	int64_t total_elems, cudaStream_t stream) {
+	if (total_elems == 0) return cudaSuccess;
+	const int blocks = static_cast<int>((total_elems + kThreads - 1) / kThreads);
+	silu_fp32_kernel<<<blocks, kThreads, 0, stream>>>(input, output, total_elems);
+	return cudaGetLastError();
+}
+
+cudaError_t launch_mul_fp32(const float* lhs, const float* rhs, float* output,
+	int64_t total_elems, cudaStream_t stream) {
+	if (total_elems == 0) return cudaSuccess;
+	const int blocks = static_cast<int>((total_elems + kThreads - 1) / kThreads);
+	mul_fp32_kernel<<<blocks, kThreads, 0, stream>>>(lhs, rhs, output, total_elems);
+	return cudaGetLastError();
+}
+
+cudaError_t launch_add_fp32(const float* lhs, const float* rhs, float* output,
+	int64_t total_elems, cudaStream_t stream) {
+	if (total_elems == 0) return cudaSuccess;
+	const int blocks = static_cast<int>((total_elems + kThreads - 1) / kThreads);
+	add_fp32_kernel<<<blocks, kThreads, 0, stream>>>(lhs, rhs, output, total_elems);
+	return cudaGetLastError();
+}
+
+cudaError_t launch_silu_mul_fp32(const float* gate, const float* up, float* output,
+	int64_t total_elems, cudaStream_t stream) {
+	if (total_elems == 0) return cudaSuccess;
+	const int blocks = static_cast<int>((total_elems + kThreads - 1) / kThreads);
+	silu_mul_fp32_kernel<<<blocks, kThreads, 0, stream>>>(gate, up, output, total_elems);
+	return cudaGetLastError();
+}
 
 }  // namespace kw::runtime

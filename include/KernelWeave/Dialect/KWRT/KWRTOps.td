@@ -121,4 +121,77 @@ def KWRT_BiasReluOp : KWRT_Op<"bias_relu"> {
 		"`(` type($input) `,` type($bias) `,` type($dst) `,` type($stream) `)`";
 }
 
+// DPS 风格逐元素 SiLU：直接写入 dst 缓冲，无 SSA 返回值（对应 kw_rt_silu）。
+// 注意：向 dst 显存写入具有副作用，严禁标注 Pure。
+def KWRT_SiluOp : KWRT_Op<"silu"> {
+	let summary = "Launch runtime silu kernel writing into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$input,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream
+	);
+	let assemblyFormat =
+		"$input `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($input) `,` type($dst) `,` type($stream) `)`";
+}
+
+// DPS 风格同 shape 逐元素乘法：直接写入 dst 缓冲，无 SSA 返回值（对应 kw_rt_mul）。
+// 注意：向 dst 显存写入具有副作用，严禁标注 Pure。
+def KWRT_MulOp : KWRT_Op<"mul"> {
+	let summary = "Launch runtime elementwise mul kernel writing into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$lhs,
+		KWRT_BufferType:$rhs,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream
+	);
+	let assemblyFormat =
+		"$lhs `,` $rhs `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($lhs) `,` type($rhs) `,` type($dst) `,` type($stream) `)`";
+}
+
+// DPS 风格同 shape 逐元素加法（残差连接）：直接写入 dst 缓冲，无 SSA 返回值（对应 kw_rt_add）。
+// 注意：向 dst 显存写入具有副作用，严禁标注 Pure。
+def KWRT_AddOp : KWRT_Op<"add"> {
+	let summary = "Launch runtime elementwise add kernel writing into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$lhs,
+		KWRT_BufferType:$rhs,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream
+	);
+	let assemblyFormat =
+		"$lhs `,` $rhs `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($lhs) `,` type($rhs) `,` type($dst) `,` type($stream) `)`";
+}
+
+// DPS 风格融合 SwiGLU 门控激活：dst = silu(gate) * up（对应 kw_rt_silu_mul）。
+// 沿用 $gate/$up 区分两个不对称输入，防止 Lowering 阶段弄反顺序；严禁标注 Pure。
+def KWRT_SiluMulOp : KWRT_Op<"silu_mul"> {
+	let summary = "Launch fused runtime silu_mul kernel writing into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$gate,
+		KWRT_BufferType:$up,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream
+	);
+	let assemblyFormat =
+		"$gate `,` $up `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($gate) `,` type($up) `,` type($dst) `,` type($stream) `)`";
+}
+
+// DPS 风格 2D 末维 Softmax：支持 f32 与 f16（对应 kw_rt_softmax）。
+// 注意：向 dst 显存写入具有副作用，严禁标注 Pure。
+def KWRT_SoftmaxOp : KWRT_Op<"softmax"> {
+	let summary = "Launch runtime last-dim softmax kernel writing into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$input,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream
+	);
+	let assemblyFormat =
+		"$input `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($input) `,` type($dst) `,` type($stream) `)`";
+}
+
 #endif // KERNELWEAVE_DIALECT_KWRT_KWRTOPS_TD

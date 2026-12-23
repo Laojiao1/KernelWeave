@@ -339,6 +339,236 @@ void run_bias_relu_case(const char* name, int M, int N, cudaStream_t stream) {
 	cudaFree(d_fused);
 }
 
+void run_swiglu_elemwise_case(const char* name, int M, int N, cudaStream_t stream) {
+	const size_t total = static_cast<size_t>(M) * N;
+	std::vector<float> h_gate(total), h_up(total), h_res(total);
+	for (size_t i = 0; i < total; ++i) {
+		h_gate[i] = static_cast<float>((static_cast<int>(i % 23) - 11)) * 0.25f;
+		h_up[i] = static_cast<float>((static_cast<int>(i % 19) - 9)) * 0.2f;
+		h_res[i] = static_cast<float>((static_cast<int>(i % 17) - 8)) * 0.15f;
+	}
+
+	void *d_gate = nullptr, *d_up = nullptr, *d_res = nullptr;
+	void *d_silu = nullptr, *d_mul = nullptr, *d_fused = nullptr, *d_add = nullptr;
+	const size_t bytes = total * sizeof(float);
+	check_cuda(cudaMalloc(&d_gate, bytes), "malloc swiglu gate");
+	check_cuda(cudaMalloc(&d_up, bytes), "malloc swiglu up");
+	check_cuda(cudaMalloc(&d_res, bytes), "malloc swiglu res");
+	check_cuda(cudaMalloc(&d_silu, bytes), "malloc swiglu silu");
+	check_cuda(cudaMalloc(&d_mul, bytes), "malloc swiglu mul");
+	check_cuda(cudaMalloc(&d_fused, bytes), "malloc swiglu fused");
+	check_cuda(cudaMalloc(&d_add, bytes), "malloc swiglu add");
+
+	check_cuda(cudaMemcpyAsync(d_gate, h_gate.data(), bytes, cudaMemcpyHostToDevice, stream), "H2D gate");
+	check_cuda(cudaMemcpyAsync(d_up, h_up.data(), bytes, cudaMemcpyHostToDevice, stream), "H2D up");
+	check_cuda(cudaMemcpyAsync(d_res, h_res.data(), bytes, cudaMemcpyHostToDevice, stream), "H2D res");
+
+	KwTensorDesc desc_gate = make_2d_f32(d_gate, M, N);
+	KwTensorDesc desc_up = make_2d_f32(d_up, M, N);
+	KwTensorDesc desc_res = make_2d_f32(d_res, M, N);
+	KwTensorDesc desc_silu = make_2d_f32(d_silu, M, N);
+	KwTensorDesc desc_mul = make_2d_f32(d_mul, M, N);
+	KwTensorDesc desc_fused = make_2d_f32(d_fused, M, N);
+	KwTensorDesc desc_add = make_2d_f32(d_add, M, N);
+
+	check_ok(kw_rt_silu(&desc_gate, &desc_silu, stream), "kw_rt_silu");
+	check_ok(kw_rt_mul(&desc_silu, &desc_up, &desc_mul, stream), "kw_rt_mul");
+	check_ok(kw_rt_silu_mul(&desc_gate, &desc_up, &desc_fused, stream), "kw_rt_silu_mul");
+	check_ok(kw_rt_add(&desc_fused, &desc_res, &desc_add, stream), "kw_rt_add");
+
+	std::vector<float> h_silu(total), h_mul(total), h_fused(total), h_add(total);
+	check_cuda(cudaMemcpyAsync(h_silu.data(), d_silu, bytes, cudaMemcpyDeviceToHost, stream), "D2H silu");
+	check_cuda(cudaMemcpyAsync(h_mul.data(), d_mul, bytes, cudaMemcpyDeviceToHost, stream), "D2H mul");
+	check_cuda(cudaMemcpyAsync(h_fused.data(), d_fused, bytes, cudaMemcpyDeviceToHost, stream), "D2H fused");
+	check_cuda(cudaMemcpyAsync(h_add.data(), d_add, bytes, cudaMemcpyDeviceToHost, stream), "D2H add");
+	check_cuda(cudaStreamSynchronize(stream), "sync swiglu elemwise");
+
+	float max_err = 0.0f;
+	for (size_t i = 0; i < total; ++i) {
+		const double ref_silu = static_cast<double>(h_gate[i]) / (1.0 + std::exp(-static_cast<double>(h_gate[i])));
+		const double ref_mul = ref_silu * static_cast<double>(h_up[i]);
+		const double ref_add = ref_mul + static_cast<double>(h_res[i]);
+
+		if (!std::isfinite(h_silu[i]) || !std::isfinite(h_mul[i]) ||
+			!std::isfinite(h_fused[i]) || !std::isfinite(h_add[i])) {
+			std::fprintf(stderr, "FAIL: %s non-finite at %zu\n", name, i);
+			std::exit(1);
+		}
+		// 融合 silu_mul 与拆分 silu+mul 必须逐位一致。
+		if (h_fused[i] != h_mul[i]) {
+			std::fprintf(stderr, "FAIL: %s silu_mul != silu+mul at %zu (%f vs %f)\n",
+				name, i, h_fused[i], h_mul[i]);
+			std::exit(1);
+		}
+		max_err = std::max(max_err, static_cast<float>(std::fabs(h_silu[i] - ref_silu)));
+		max_err = std::max(max_err, static_cast<float>(std::fabs(h_mul[i] - ref_mul)));
+		max_err = std::max(max_err, static_cast<float>(std::fabs(h_add[i] - ref_add)));
+	}
+	if (max_err > 1e-5f) {
+		std::fprintf(stderr, "FAIL: %s max_err=%.3e > 1e-5\n", name, max_err);
+		std::exit(1);
+	}
+	std::printf("[PASS] %-28s (%dx%d fused bit-exact) max_abs_err=%.3e\n", name, M, N, max_err);
+
+	cudaFree(d_gate);
+	cudaFree(d_up);
+	cudaFree(d_res);
+	cudaFree(d_silu);
+	cudaFree(d_mul);
+	cudaFree(d_fused);
+	cudaFree(d_add);
+}
+
+void run_softmax_fp32_case(const char* name, int M, int N, size_t byte_offset, cudaStream_t stream) {
+	const size_t total = static_cast<size_t>(M) * N;
+	std::vector<float> h_in(total);
+	for (int r = 0; r < M; ++r) {
+		// 行内叠加不同偏移（含接近 +80 的大值），验证减最大值防溢出稳定性。
+		const float row_shift = static_cast<float>((r % 5) - 1) * 25.0f;
+		for (int c = 0; c < N; ++c) {
+			const float base = static_cast<float>(((r * 13 + c * 7) % 29) - 14) * 0.2f;
+			h_in[static_cast<size_t>(r) * N + c] = base + row_shift;
+		}
+	}
+
+	const size_t bytes = total * sizeof(float);
+	void *d_in_raw = nullptr, *d_out_raw = nullptr;
+	check_cuda(cudaMalloc(&d_in_raw, bytes + byte_offset), "malloc softmax f32 in");
+	check_cuda(cudaMalloc(&d_out_raw, bytes + byte_offset), "malloc softmax f32 out");
+	void* d_in = static_cast<uint8_t*>(d_in_raw) + byte_offset;
+	void* d_out = static_cast<uint8_t*>(d_out_raw) + byte_offset;
+
+	check_cuda(cudaMemcpyAsync(d_in, h_in.data(), bytes, cudaMemcpyHostToDevice, stream), "H2D softmax f32");
+
+	KwTensorDesc desc_in = make_2d_f32(d_in, M, N);
+	KwTensorDesc desc_out = make_2d_f32(d_out, M, N);
+	check_ok(kw_rt_softmax(&desc_in, &desc_out, stream), name);
+
+	std::vector<float> h_out(total, 0.0f);
+	check_cuda(cudaMemcpyAsync(h_out.data(), d_out, bytes, cudaMemcpyDeviceToHost, stream), "D2H softmax f32");
+	check_cuda(cudaStreamSynchronize(stream), "sync softmax f32");
+
+	float max_err = 0.0f;
+	double max_sum_err = 0.0;
+	for (int r = 0; r < M; ++r) {
+		const size_t off = static_cast<size_t>(r) * N;
+		double row_max = -1e300;
+		for (int c = 0; c < N; ++c) row_max = std::max(row_max, static_cast<double>(h_in[off + c]));
+		double row_sum = 0.0;
+		for (int c = 0; c < N; ++c) row_sum += std::exp(static_cast<double>(h_in[off + c]) - row_max);
+
+		double out_sum = 0.0;
+		for (int c = 0; c < N; ++c) {
+			const float got = h_out[off + c];
+			const double ref = std::exp(static_cast<double>(h_in[off + c]) - row_max) / row_sum;
+			if (!std::isfinite(got)) {
+				std::fprintf(stderr, "FAIL: %s non-finite at (%d,%d)\n", name, r, c);
+				std::exit(1);
+			}
+			out_sum += got;
+			max_err = std::max(max_err, static_cast<float>(std::fabs(got - ref)));
+		}
+		max_sum_err = std::max(max_sum_err, std::fabs(out_sum - 1.0));
+	}
+	if (max_err > 1e-5f || max_sum_err > 1e-5) {
+		std::fprintf(stderr, "FAIL: %s max_err=%.3e sum_err=%.3e\n", name, max_err, max_sum_err);
+		std::exit(1);
+	}
+	std::printf("[PASS] %-28s (%dx%d, off=%zu) max_abs_err=%.3e sum_err=%.3e\n",
+		name, M, N, byte_offset, max_err, max_sum_err);
+
+	cudaFree(d_in_raw);
+	cudaFree(d_out_raw);
+}
+
+void run_softmax_fp16_case(const char* name, int M, int N, cudaStream_t stream) {
+	const size_t total = static_cast<size_t>(M) * N;
+	std::vector<half> h_in(total);
+	for (int r = 0; r < M; ++r) {
+		for (int c = 0; c < N; ++c) {
+			// 整体平移 +20.0：若未减最大值或在 FP16 内直接算 exp(20)，将立刻上溢成 inf。
+			const float val = 20.0f + static_cast<float>(((r * 11 + c * 5) % 21) - 10) * 0.25f;
+			h_in[static_cast<size_t>(r) * N + c] = __float2half(val);
+		}
+	}
+
+	const size_t bytes = total * sizeof(half);
+	void *d_in = nullptr, *d_out = nullptr;
+	check_cuda(cudaMalloc(&d_in, bytes), "malloc softmax f16 in");
+	check_cuda(cudaMalloc(&d_out, bytes), "malloc softmax f16 out");
+	check_cuda(cudaMemcpyAsync(d_in, h_in.data(), bytes, cudaMemcpyHostToDevice, stream), "H2D softmax f16");
+
+	KwTensorDesc desc_in = make_2d_f16(d_in, M, N);
+	KwTensorDesc desc_out = make_2d_f16(d_out, M, N);
+	check_ok(kw_rt_softmax(&desc_in, &desc_out, stream), name);
+
+	std::vector<half> h_out(total);
+	check_cuda(cudaMemcpyAsync(h_out.data(), d_out, bytes, cudaMemcpyDeviceToHost, stream), "D2H softmax f16");
+	check_cuda(cudaStreamSynchronize(stream), "sync softmax f16");
+
+	float max_err = 0.0f;
+	double max_sum_err = 0.0;
+	for (int r = 0; r < M; ++r) {
+		const size_t off = static_cast<size_t>(r) * N;
+		double row_max = -1e300;
+		for (int c = 0; c < N; ++c) {
+			row_max = std::max(row_max, static_cast<double>(__half2float(h_in[off + c])));
+		}
+		double row_sum = 0.0;
+		for (int c = 0; c < N; ++c) {
+			row_sum += std::exp(static_cast<double>(__half2float(h_in[off + c])) - row_max);
+		}
+		double out_sum = 0.0;
+		for (int c = 0; c < N; ++c) {
+			const float got = __half2float(h_out[off + c]);
+			const double ref = std::exp(static_cast<double>(__half2float(h_in[off + c])) - row_max) / row_sum;
+			if (!std::isfinite(got)) {
+				std::fprintf(stderr, "FAIL: %s non-finite at (%d,%d)\n", name, r, c);
+				std::exit(1);
+			}
+			out_sum += got;
+			max_err = std::max(max_err, static_cast<float>(std::fabs(got - ref)));
+		}
+		max_sum_err = std::max(max_sum_err, std::fabs(out_sum - 1.0));
+	}
+	if (max_err > 2e-3f || max_sum_err > 5e-3) {
+		std::fprintf(stderr, "FAIL: %s max_err=%.3e sum_err=%.3e\n", name, max_err, max_sum_err);
+		std::exit(1);
+	}
+	std::printf("[PASS] %-28s (%dx%d shifted +20) max_abs_err=%.3e sum_err=%.3e\n",
+		name, M, N, max_err, max_sum_err);
+
+	cudaFree(d_in);
+	cudaFree(d_out);
+}
+
+void run_v3_2_invalid_arg_cases(cudaStream_t stream) {
+	void* d_buf = nullptr;
+	check_cuda(cudaMalloc(&d_buf, 1024), "malloc invalid arg buf");
+
+	KwTensorDesc d_1d = make_1d_f32(d_buf, 16);
+	KwTensorDesc d_2d_f16_a = make_2d_f16(d_buf, 4, 4);
+	KwTensorDesc d_2d_f16_b = make_2d_f16(d_buf, 4, 4);
+	KwTensorDesc d_2d_f32_a = make_2d_f32(d_buf, 4, 4);
+	KwTensorDesc d_2d_f32_b = make_2d_f32(d_buf, 4, 8);
+
+	if (kw_rt_softmax(&d_1d, &d_1d, stream) != KW_ERR_INVALID_ARG) {
+		std::fprintf(stderr, "FAIL: softmax 1D should return KW_ERR_INVALID_ARG\n");
+		std::exit(1);
+	}
+	if (kw_rt_add(&d_2d_f16_a, &d_2d_f16_b, &d_2d_f16_b, stream) != KW_ERR_UNSUPPORTED) {
+		std::fprintf(stderr, "FAIL: add f16 should return KW_ERR_UNSUPPORTED\n");
+		std::exit(1);
+	}
+	if (kw_rt_mul(&d_2d_f32_a, &d_2d_f32_b, &d_2d_f32_a, stream) != KW_ERR_INVALID_ARG) {
+		std::fprintf(stderr, "FAIL: mul shape mismatch should return KW_ERR_INVALID_ARG\n");
+		std::exit(1);
+	}
+
+	std::printf("[PASS] %-28s (softmax 1D / add f16 / mul mismatch)\n", "v3_2_invalid_arg_guards");
+	cudaFree(d_buf);
+}
+
 }  // namespace
 
 int main() {
@@ -362,6 +592,12 @@ int main() {
 	run_cast_case(stream);
 	run_bias_relu_case("bias_relu_aligned_fp32", 128, 256, stream);
 	run_bias_relu_case("bias_relu_odd_tail_fp32", 37, 259, stream);
+	run_swiglu_elemwise_case("swiglu_elemwise_odd_fp32", 37, 259, stream);
+	run_softmax_fp32_case("softmax_fp32_small_block", 37, 259, 0, stream);
+	run_softmax_fp32_case("softmax_fp32_online_vec4", 32, 2048, 0, stream);
+	run_softmax_fp32_case("softmax_fp32_unaligned_fb", 16, 1024, 4, stream);
+	run_softmax_fp16_case("softmax_fp16_odd_block", 37, 1027, stream);
+	run_v3_2_invalid_arg_cases(stream);
 
 	check_cuda(cudaStreamDestroy(stream), "destroy stream");
 	std::printf("All KernelWeave CUDA Runtime unit tests passed!\n");

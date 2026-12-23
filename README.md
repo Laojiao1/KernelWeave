@@ -11,7 +11,7 @@ KernelWeave 是一个基于 MLIR 18 C++ 构建的 **端到端静态推理图 AOT
 - 编译期静态显存规划与 CUDA Graph 执行：基于 `kw_rt` 层精确活跃区间 `[birth, death]`（Op-agnostic 扫描 SSA 使用关系，支持空闲块切分与相邻合并）实现 `--kw-plan-memory=none|linear|reuse`；配合 8 参数 `abi_version: 2` C ABI 入口硬校验（空指针、容量、256B 对齐），清零逐轮动态 `cudaMallocAsync/cudaFreeAsync` 并解锁静态 CUDA Graph 回放。
 - 脱离 Python 的 AOT 部署：通过自研 `kw` 图方言、`kw_rt` 运行时方言、`TypeConverter` 与统一 C ABI `KwTensorDesc`，将计算图编译为主机端动态库 `model.so` + 打包权重，链接独立的纯裸指针 CUDA 运行库 `libkernelweave_cuda_rt.so`（不依赖 PyTorch/ATen）。
 
-在架构定位上，`KernelWeave` 按通用、可扩展的编译底座设计：前端通过统一图级规范解耦（已支持 `torch.fx`，V3.5 规划 ONNX），底层通过统一 C ABI 解耦（后续可扩展 `Softmax`、`LayerNorm`、量化支持或替换底层运行库）。
+在架构定位上，`KernelWeave` 按通用、可扩展的编译底座设计：前端通过统一图级规范解耦（已支持 `torch.fx`，V3.5 规划 ONNX），底层通过统一 C ABI 解耦（已增量接入 `SiLU` / `Mul` / `Add` / `SiLU_Mul` / `Online Softmax`，后续可扩展 `LayerNorm`、量化支持或替换底层运行库）。
 
 ## 2. 系统架构
 
@@ -24,12 +24,13 @@ KernelWeave 是一个基于 MLIR 18 C++ 构建的 **端到端静态推理图 AOT
         ▼
 [第 1 层：kw Graph Dialect（kw.*）—— 图级校验、布局优化、融合与分发]
   - kw.weight / kw.get_weight / kw.transpose / kw.matmul / kw.bias_add / kw.relu / kw.cast / kw.bias_relu
+  - kw.silu / kw.mul / kw.add / kw.silu_mul / kw.softmax（V3.2 多分支与融合）
   - 复用 MLIR --canonicalize / --cse / --symbol-dce 与自定义图 Pass
         │  TypeConverter（tensor -> !kw_rt.buffer）+ 显式 alloc/dealloc 生命周期
         ▼
 [第 2 层：kw_rt Runtime Dialect（kw_rt.*）—— 设备缓冲、静态显存规划与后端调用抽象]
   - !kw_rt.workspace / kw_rt.workspace_view / kw_rt.alloc / kw_rt.dealloc / kw_rt.get_weight
-  - kw_rt.gemm / kw_rt.bias_add / kw_rt.relu / kw_rt.cast / kw_rt.bias_relu
+  - kw_rt.gemm / kw_rt.bias_add / kw_rt.relu / kw_rt.cast / kw_rt.bias_relu / kw_rt.silu / kw_rt.mul / kw_rt.add / kw_rt.silu_mul / kw_rt.softmax
   - --kw-plan-memory=none|linear|reuse（Op-agnostic 生命周期分析 + First-Fit 切分合并复用）
         │  ConversionTarget + applyFullConversion
         ▼
@@ -41,7 +42,7 @@ KernelWeave 是一个基于 MLIR 18 C++ 构建的 **端到端静态推理图 AOT
         ▼
 [独立薄 CUDA Runtime：libkernelweave_cuda_rt.so（nvcc -arch=sm_120）]
   - 纯裸指针 + cudaStream_t + 外部预分配静态 Workspace（保留 mode=none 动态 alloc/free 兼容）
-  - 路由至 WMMA 128x128 / WMMA 64x64 / v1 tiled fallback 及后续扩展算子
+  - 路由至 WMMA 128x128 / WMMA 64x64 / v1 tiled fallback、SiLU/Mul/Add/SiLU_Mul 及脱离 ATen 的 Online Softmax / Block Softmax
         │
         ▼
 [GPU 执行与验证]
@@ -68,7 +69,7 @@ KernelWeave/
 ├── test/                            # MLIR lit + FileCheck 回归测试
 ├── tests/
 │   ├── runtime/                     # 独立纯 C++ GPU 运行库单测（test_cuda_rt）
-│   └── e2e/                         # 端到端 AOT GPU 闭环对拍测试（test_v1_e2e / test_v2_fp16_e2e / test_v2_5_fx_e2e.py / test_v3_1_workspace_e2e.py）
+│   └── e2e/                         # 端到端 AOT GPU 闭环对拍测试（test_v1_e2e / test_v2_fp16_e2e / test_v2_5_fx_e2e.py / test_v3_1_workspace_e2e.py / test_v3_2_multibranch_e2e.py）
 ├── scripts/                         # 环境隔离与一键构建验收脚本
 └── experiments/                     # 立项预打包 A/B、V2.4 四组消融（01_v2_ablation/）与 V3.1 静态显存及 CUDA Graph 消融（02_v3_1_memory_plan_ablation/），results/ 不入库
 ```
@@ -97,7 +98,7 @@ KernelWeave/
 - 编译器侧：CMake 3.28.6、GCC/G++ 9.4.0、Ninja、LLVM/MLIR 18.1.8（`/usr/lib/llvm-18`）、`lit` + `FileCheck`
 - 运行库侧：CUDA Toolkit 12.8（`nvcc -arch=sm_120`）、RTX 5060 Laptop GPU
 
-一键执行全链路构建与 6 步自动化回归（MLIR 编译器构建 → 20/20 `lit` 测试 → CUDA 运行库与 `kw-run` 构建 → 13 组运行库单测 → FP32 & FP16 端到端 AOT 真卡对拍与种子稳定性校验 → 三层 IR 导出到本地 `ir_dumps/`）：
+一键执行全链路构建与 6 步自动化回归（MLIR 编译器构建 → 24/24 `lit` 测试 → CUDA 运行库与 `kw-run` 构建 → 19 组运行库单测 → FP32 & FP16 端到端 AOT 真卡对拍与种子稳定性校验 → 三层 IR 导出到本地 `ir_dumps/`）：
 
 ```bash
 bash scripts/02_build_and_check.sh
@@ -125,14 +126,18 @@ bash experiments/01_v2_ablation/profile_nsys_ncu.sh
 # 运行 V3.1 D/E/F/G 控制变量实验与 nsys 归因
 python3 experiments/02_v3_1_memory_plan_ablation/run_memory_ablation.py
 bash experiments/02_v3_1_memory_plan_ablation/profile_v3_1_nsys.sh
+
+# 运行 V3.2 SwiGLU FFN + Residual 与 3 路 Softmax 真机 E2E 验证
+/home/laojiao/miniconda3/envs/triton/bin/python tests/e2e/test_v3_2_multibranch_e2e.py
 ```
 
-当前实测通过内容（RTX 5060 `sm_120`，截至 V3.1）：
-- `build/compiler/bin/kw-opt`（`kw` / `kw_rt` 双层方言，含显式 `kw.cast`/`kw_rt.cast`、`!kw_rt.workspace`/`kw_rt.workspace_view`、`--kw-prepack-weights` 编译期权重预打包、`--kw-fuse-bias-relu` 独立融合、`--kw-plan-memory=none|linear|reuse` 三段解耦静态显存规划与共享策略分发）编译通过，`check-kw` 20/20 `lit` + `FileCheck` 测试全部通过。
-- `build/runtime/libkernelweave_cuda_rt.so` 编译通过，`test_cuda_rt` 13/13 组独立 GPU 单测通过（覆盖 FP32 tiled、FP16 tiled、WMMA 64/128-tile aligned & general、输入未 16B 对齐回退 `tiled`、输出未 32B 对齐降级 `general`、`cast` 与对齐/奇数尾块 `bias_relu` 融合逐位一致校验）。
+当前实测通过内容（RTX 5060 `sm_120`，截至 V3.2）：
+- `build/compiler/bin/kw-opt`（`kw` / `kw_rt` 双层方言，含显式 `kw.cast`/`kw_rt.cast`、`!kw_rt.workspace`/`kw_rt.workspace_view`、`--kw-prepack-weights` 编译期权重预打包、`--kw-fuse-bias-relu` 与 `--kw-fuse-silu-mul` 独立融合、`--kw-plan-memory=none|linear|reuse` 三段解耦静态显存规划与共享策略分发）编译通过，`check-kw` 24/24 `lit` + `FileCheck` 测试全部通过。
+- `build/runtime/libkernelweave_cuda_rt.so` 编译通过，`test_cuda_rt` 19/19 组独立 GPU 单测通过（覆盖 FP32 tiled、FP16 tiled、WMMA 64/128-tile aligned & general、输入未 16B 对齐回退 `tiled`、输出未 32B 对齐降级 `general`、`cast`、对齐/奇数尾块 `bias_relu`、FP32 `silu`/`mul`/`add`/`silu_mul` 融合逐位一致、3 路 FP32 Softmax 分支与平移 `+20.0` FP16 Softmax）。
 - 端到端 AOT 闭环验证全部通过（`test_v1_e2e` 3/3 + `test_v2_fp16_e2e` 11/11 + `test_kwc_seed_stability` 通过；每组均经 `kwc.py` 编译产出 `model.so` + 256B 对齐 `weights.bin/json`，再拉起全新纯 C++ `kw-run` 进程在真卡运行，并与独立 CPU `double` 参考逐元素对拍）。
 - `frontend/export_fx.py` + `tools/kw_py_runner.py` 端到端闭环通过：`fp16_mlp` 双参考对拍（严格精度对齐 `1.897e-6`、原生 `nn.Module` `4.808e-5`）且 Python `ctypes` 与纯 C++ `kw-run` 输出逐字节一致（`0.000e+00`）；奇数尾块混合决策 MLP（Ref1 `3.695e-6` / Ref2 `4.234e-5`）、FP32 自定义 MLP（`1.043e-7`）、无偏置 Linear、末层 `Linear+ReLU`（`alloc=1`）及 6 项前后端非法输入/算子拦截全通过。
-- `test_v3_1_workspace_e2e.py` 全通过：`fp16_mlp_128` 三模式（`none`/`linear`/`reuse`）`workspace_bytes` 为 `0 / 360448 / 262144`、`dynamic_allocs` 为 `4 / 0 / 0`，`linear`/`reuse` 与 `none` 以及 Python/C++ 均逐字节一致（`0.000e+00`）；`fp16_linear_nobias`（`ws=0, dyn_allocs=0`）允许 Graph 捕获；`mode=none`（`dyn_allocs=4`）被准入拦截；4 项 ABI v2 入口硬校验（空指针、容量不足、负数容量、未 256B 对齐）均返回 `KW_ERR_INVALID_ARG (1)`；双 Runner 均拒绝 `abi_version: 1`；CUDA Graph 经 `0xA5` 哨兵值覆写回放后与 eager `reuse` 逐字节一致。
+- `test_v3_1_workspace_e2e.py` 全通过（16/16）：`fp16_mlp_128` 三模式（`none`/`linear`/`reuse`）`workspace_bytes` 为 `0 / 360448 / 262144`、`dynamic_allocs` 为 `4 / 0 / 0`，`linear`/`reuse` 与 `none` 以及 Python/C++ 均逐字节一致（`0.000e+00`）；`fp16_linear_nobias`（`ws=0, dyn_allocs=0`）允许 Graph 捕获；`mode=none`（`dyn_allocs=4`）被准入拦截；4 项 ABI v2 入口硬校验（空指针、容量不足、负数容量、未 256B 对齐）均返回 `KW_ERR_INVALID_ARG (1)`；双 Runner 均拒绝 `abi_version: 1`；CUDA Graph 经 `0xA5` 哨兵值覆写回放后与 eager `reuse` 逐字节一致。
+- `test_v3_2_multibranch_e2e.py` 全通过（25/25，`PlanMemoryPass.cpp` / `VerifyGraphPass.cpp` / `PrepackWeightsPass.cpp` / `DispatchGemmPass.cpp` 均零改动复用）：`swiglu_ffn_res_128` 实测 `589824 -> 393216 B`（`33.33%` 压缩率），`linear`/`reuse`/`fused vs unfused`/`py_runner vs C++`/`cuda_graph vs eager` 均 `0.000e+00`，`reuse` vs `Ref1`/`Ref2` 最大误差 `4.768e-07` / `2.442e-04`，交换律融合 vs `Ref1` 最大误差 `1.191e-07`；3 路 `Linear -> Softmax`（`fp32_block_259` `1.397e-09`、`fp32_online_2048` `3.492e-10`、`fp16_block_1027` `9.537e-07`）均直写输出且 `cuda_graph`/Python/C++ 逐位一致；4 项前端负例全部被拦截。
 
 ### V2.4 四组控制变量消融实测摘要（关闭 Profiling，多轮中位数）
 
@@ -162,9 +167,9 @@ bash experiments/02_v3_1_memory_plan_ablation/profile_v3_1_nsys.sh
 | `mlp_512` | 64.6 | 58.9 | 55.1 | 37.4 | 42.86% (`3670016 -> 2097152 B`) | 1212.6 → 1210.6 MiB | **1.73x** | **1.47x** |
 | `linear_2048` | 652.9 | 639.0 | 624.7 | 640.0 | 0.00% (`16777216 B`) | 1254.6 → 1254.6 MiB | 1.02x | 0.98x |
 
-三点核心 `nsys` 归因结论：
-1. **小模型非计算开销元凶是逐核发射抖动而非动态分配**：D→E/F 将 `cudaMallocAsync/cudaFreeAsync` 从 `124/124` 清零，但池化分配单次中位仅 `0.28..0.40 us`；真正主导延迟的是逐核 `cudaLaunchKernel`（155 次）在 WSL2 WDDM 路径下的提交抖动（7 轮极差 `42..109 us`）。切至 G 组后，155 次逐核提交合并为 1 次 `cudaGraphLaunch`（中位 `6.17 us`，`cudaLaunchKernel` 仅余首次验证+捕获共 10 次），`mlp_small` 极差收敛至 `11.4..14.2 us`。
-2. **中大矩阵逼近 GPU 计算下界**：`mlp_512` 的 D→E→F 延迟呈单调下降且 Workspace 压缩 `42.86%`（进程口径同步下降 `2.0 MiB`）；G 组 `37.4 us` 距 `nsys` 实测单轮纯 GPU 计算下界 `35.47 us` 仅剩 `1.93 us` 非计算开销（有效计算占比 `94.8%`）。
+三点核心 `nsys` 归因结论（严守证据边界）：
+1. **小模型主要可观测收益来自 Graph 提交方式**：D→E 证实动态 `cudaMallocAsync/cudaFreeAsync` 可从 `124/124` 清零（单次中位仅 `0.28..0.40 us`），但 `mlp_small` 并未随之明显加速；F→G 复用同一份 `reuse` 包并切至 CUDA Graph 后，155 次逐核 `cudaLaunchKernel` 合并为 31 次整图 `cudaGraphLaunch`（中位 `6.17 us`），三个 MLP 的稳态中位数均明显下降且极差收敛（`mlp_small` `11.4..14.2 us`）。补采节点级时间线显示回放时相邻 Kernel 排布更紧，但当前对照组不足以进一步断言某条特定系统提交路径（如 WSL2 WDDM）是唯一根因。
+2. **同口径节点时间线观测（不做跨组跨趟相减）**：`mlp_512` 的 D→E→F 延迟呈单调下降且 Workspace 压缩 `42.86%`（进程口径同步下降 `2.0 MiB`）。原图级 `nsys` 报告中 D/F 含首次与预热的 31 次平均 Kernel 之和为 `35.47 us` / `35.54 us`，G 组不含回放节点均值，不能与另一趟正式无 Profiling 实验的 `37.4 us` 中位数相减或视为理论下界；在补采 `mlp_512` G 组节点级时间线（20 次前向首尾跨度）上，相邻 Kernel 间隔共 `128291 ns`（约 `6.415 us`/次），Kernel 时间占首尾跨度 `700429 / 828720 ≈ 84.52%`（仅描述该选定追踪区间，不含首尾 Event 边界与 Kernel 内部利用率）。
 3. **大矩阵算力主导与系统因果链**：`linear_2048` 单轮计算约 `630 us`、仅 2 个融合 Kernel，D/E/F/G 基本持平；但对中小模型，正是静态显存规划清零动态分配、固化显存地址拓扑，才解锁了安全可捕获的静态 CUDA Graph。
 
 ## 6. 开发进度与后续规划
@@ -180,10 +185,10 @@ bash experiments/02_v3_1_memory_plan_ablation/profile_v3_1_nsys.sh
 - [x] V2.4：A/B/C/D 四组控制变量消融实验（无 Profiling 多轮中位数）与 `nsys`/`cuobjdump` 硬件归因完成
 - [x] V2.5：轻量 `torch.fx` 前端导出与 Python `ctypes` 零拷贝双参考对拍全通过（双参考 + Python/C++ 逐字节交叉对拍 + 6 项负例保护）
 - [x] V3.1：三段解耦静态显存规划 Pass（`--kw-plan-memory=none|linear|reuse`）、8 参数 Workspace C ABI（`abi_version: 2`）、`kw-run --cuda-graph`（含 `0xA5` 哨兵值真实回放校验）与 D/E/F/G 控制变量 `nsys` 归因完成
-- [ ] V3.2：增量接入 `silu`/`mul`/`add`/`silu_mul` 融合与 `Online Softmax`，验证 `SwiGLU FFN + Residual` 与 `Linear -> Softmax` 多分支 DAG
+- [x] V3.2：增量接入 `silu`/`mul`/`add`/`silu_mul` 融合与脱离 ATen 的 `Online Softmax`，验证 `SwiGLU FFN + Residual`（`PlanMemoryPass` 零改动复用，`589824 -> 393216 B`）与 3 路 `Linear -> Softmax` 多分支 DAG
 - [ ] V3.3：三策略 GEMM 成本模型实验（含 `decode_m1` 与非整除 `N`/`K` 独立验证集）+ `BiasReLUCast` 融合
 - [ ] V3.4：V3 全链路消融及 `cuBLAS / cuBLASLt`、`PyTorch Eager` 外部基线对标
 - [ ] V3.5：抽离共享 `frontend/kw_builder.py`、收口版 `frontend/export_onnx.py` 与 FX/ONNX 双前端交叉验收
 - [ ] V3.6（可选）：GEMM Epilogue 融合实验
 
-当前状态：V1、V2（V2.1～V2.5）与 V3.1（静态显存规划、8 参数 Workspace C ABI、`abi_version: 2`、CUDA Graph 与 D/E/F/G 硬件归因）均已在 RTX 5060 `sm_120` 上完成并通过验证；下一阶段将进入 V3.2（`silu`/`mul`/`add`/`silu_mul`/`softmax` 与多分支 DAG `SwiGLU FFN + Residual`、`Linear -> Softmax`）。
+当前状态：V1、V2（V2.1～V2.5）、V3.1（静态显存规划、8 参数 Workspace C ABI、`abi_version: 2`、CUDA Graph 与 D/E/F/G 硬件归因）与 V3.2（`silu`/`mul`/`add`/`silu_mul` 融合、`Online Softmax`、`SwiGLU FFN + Residual` 与 3 路 `Linear -> Softmax`）均已在 RTX 5060 `sm_120` 上完成并通过验证；等待 V3.2 复盘后进入 V3.3（三策略 GEMM 成本模型与 `BiasReLUCast`）。

@@ -113,4 +113,62 @@ def KW_BiasReluOp : KW_Op<"bias_relu", [Pure]> {
 	let hasVerifier = 1;
 }
 
+// 9. 逐元素 SiLU 激活：x / (1 + exp(-x))，图层纯值语义。
+def KW_SiluOp : KW_Op<"silu", [Pure]> {
+	let summary = "Elementwise SiLU activation";
+	let arguments = (ins KW_Tensor:$input);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+	let hasVerifier = 1;
+}
+
+// 10. 同 shape 逐元素乘法（不支持隐式广播），用于 SwiGLU 门控分支汇合。
+def KW_MulOp : KW_Op<"mul", [Pure]> {
+	let summary = "Elementwise multiplication on matching shapes";
+	let arguments = (ins
+		KW_Tensor:$lhs,
+		KW_Tensor:$rhs
+	);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat =
+		"$lhs `,` $rhs attr-dict `:` `(` type($lhs) `,` type($rhs) `)` `->` type($result)";
+	let hasVerifier = 1;
+}
+
+// 11. 同 shape 逐元素加法（不支持隐式广播），用于残差连接。
+def KW_AddOp : KW_Op<"add", [Pure]> {
+	let summary = "Elementwise addition on matching shapes (residual add)";
+	let arguments = (ins
+		KW_Tensor:$lhs,
+		KW_Tensor:$rhs
+	);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat =
+		"$lhs `,` $rhs attr-dict `:` `(` type($lhs) `,` type($rhs) `)` `->` type($result)";
+	let hasVerifier = 1;
+}
+
+// 12. 融合 SwiGLU 门控激活：output = silu(gate) * up。
+// 明确命名为 $gate 与 $up（而非 $lhs/$rhs），因为两个操作数不对称，防止融合或 Lowering 时弄反顺序。
+def KW_SiluMulOp : KW_Op<"silu_mul", [Pure]> {
+	let summary = "Fused SwiGLU activation: silu(gate) * up";
+	let arguments = (ins
+		KW_Tensor:$gate,
+		KW_Tensor:$up
+	);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat =
+		"$gate `,` $up attr-dict `:` `(` type($gate) `,` type($up) `)` `->` type($result)";
+	let hasVerifier = 1;
+}
+
+// 13. 2D 末维 Softmax：支持 f32 与 f16（运行期 FP16 规约仍保持 FP32 累加）。
+def KW_SoftmaxOp : KW_Op<"softmax", [Pure]> {
+	let summary = "Row-wise (last-dim) Softmax on a 2D tensor";
+	let arguments = (ins KW_Tensor:$input);
+	let results = (outs KW_Tensor:$result);
+	let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+	let hasVerifier = 1;
+}
+
 #endif // KERNELWEAVE_DIALECT_KW_KWOPS_TD

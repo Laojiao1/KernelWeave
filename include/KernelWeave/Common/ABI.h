@@ -62,7 +62,7 @@ int32_t kw_rt_free(void* ptr, void* stream);
 // 2. 权重表查找（按符号名查 GPU 设备裸指针，找不到返回 KW_ERR_WEIGHT_NOT_FOUND）
 int32_t kw_rt_lookup_weight(const KwWeightTable* table, const char* name, void** out_ptr);
 
-// 3. V1 首批计算算子（均只向传入 stream 异步入队，不做隐式全设备同步）
+// 3. 支持的算子（均只向传入 stream 异步入队，不做隐式全设备同步）
 int32_t kw_rt_gemm(const KwTensorDesc* a, const KwTensorDesc* b, const KwTensorDesc* c,
                    int32_t transpose_b, int32_t candidate, void* stream);
 int32_t kw_rt_bias_add(const KwTensorDesc* input, const KwTensorDesc* bias,
@@ -70,6 +70,11 @@ int32_t kw_rt_bias_add(const KwTensorDesc* input, const KwTensorDesc* bias,
 int32_t kw_rt_relu(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_cast(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_bias_relu(const KwTensorDesc* input, const KwTensorDesc* bias, const KwTensorDesc* output, void* stream);
+int32_t kw_rt_silu(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
+int32_t kw_rt_mul(const KwTensorDesc* lhs, const KwTensorDesc* rhs, const KwTensorDesc* output, void* stream);
+int32_t kw_rt_add(const KwTensorDesc* lhs, const KwTensorDesc* rhs, const KwTensorDesc* output, void* stream);
+int32_t kw_rt_silu_mul(const KwTensorDesc* gate, const KwTensorDesc* up, const KwTensorDesc* output, void* stream);
+int32_t kw_rt_softmax(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
 
 // 4. model.so 导出的统一推理入口签名（采用数组传参，后续多输入模型无需重编 kw-run）
 // V3 起在 stream 前新增调用方预分配并持有的 workspace 裸指针与字节容量。

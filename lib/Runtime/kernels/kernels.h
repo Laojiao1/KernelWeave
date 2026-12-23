@@ -29,6 +29,21 @@ cudaError_t launch_cast(const void* input, void* output,
 cudaError_t launch_bias_relu_fp32(const float* input, const float* bias, float* output, 
     int M, int N, cudaStream_t stream);
 
+cudaError_t launch_silu_fp32(const float* input, float* output,
+	int64_t total_elems, cudaStream_t stream);
+
+cudaError_t launch_mul_fp32(const float* lhs, const float* rhs, float* output,
+	int64_t total_elems, cudaStream_t stream);
+
+cudaError_t launch_add_fp32(const float* lhs, const float* rhs, float* output,
+	int64_t total_elems, cudaStream_t stream);
+
+cudaError_t launch_silu_mul_fp32(const float* gate, const float* up, float* output,
+	int64_t total_elems, cudaStream_t stream);
+
+cudaError_t launch_softmax(const void* input, void* output,
+	KwDType dtype, int M, int N, cudaStream_t stream);
+
 }  // namespace kw::runtime
 
 #endif  // KERNELWEAVE_RUNTIME_KERNELS_H
