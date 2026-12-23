@@ -40,11 +40,11 @@ flowchart TB
 
 ## 已实现的核心能力
 
-- **自定义 MLIR 方言与多级降级**　用 `kw` 表达张量计算和多分支依赖，用 `kw_rt` 显式表达设备缓冲区、权重和 CUDA Stream，再降级到 LLVM。
-- **混合精度与图融合**　显式表示 FP16/FP32 转换，支持 Bias + ReLU、Bias + ReLU + Cast、SiLU + Mul 融合。改写前检查精度和消费者数量，保留其他分支仍需使用的中间结果。
-- **权重预打包与算子分发**　按矩阵形状和布局选择 Tiled 或 WMMA GEMM。预打包与分发共用[评分策略](include/KernelWeave/Common/GemmDispatchPolicy.h)，支持 `work`、`linear-util` 和 `power-util`。Softmax 支持 Online 与通用 Block 两条路径。
-- **编译期显存规划**　[PlanMemoryPass](lib/Transforms/PlanMemoryPass.cpp) 根据 SSA 最后一次使用确定缓冲区生命周期，以 First-Fit 分配 256 字节对齐的地址，支持动态分配、线性预分配和生命周期复用。
-- **独立部署与 GPU 执行**　C++ 执行器支持 CUDA Graph 捕获与回放。[Python 执行器](tools/kw_py_runner.py) 可通过 `ctypes` 直接传入 PyTorch CUDA 张量的设备指针和流句柄。
+- **自定义 MLIR 方言与多级降级**：用 `kw` 表达张量计算和多分支依赖，用 `kw_rt` 显式表达设备缓冲区、权重和 CUDA Stream，再降级到 LLVM。
+- **混合精度与图融合**：显式表示 FP16/FP32 转换，支持 Bias + ReLU、Bias + ReLU + Cast、SiLU + Mul 融合。改写前检查精度和消费者数量，保留其他分支仍需使用的中间结果。
+- **权重预打包与算子分发**：按矩阵形状和布局选择 Tiled 或 WMMA GEMM。预打包与分发共用[评分策略](include/KernelWeave/Common/GemmDispatchPolicy.h)，支持 `work`、`linear-util` 和 `power-util`。Softmax 支持 Online 与通用 Block 两条路径。
+- **编译期显存规划**：[PlanMemoryPass](lib/Transforms/PlanMemoryPass.cpp) 根据 SSA 最后一次使用确定缓冲区生命周期，以 First-Fit 分配 256 字节对齐的地址，支持动态分配、线性预分配和生命周期复用。
+- **独立部署与 GPU 执行**：C++ 执行器支持 CUDA Graph 捕获与回放。[Python 执行器](tools/kw_py_runner.py) 可通过 `ctypes` 直接传入 PyTorch CUDA 张量的设备指针和流句柄。
 
 ## 优化实测
 
@@ -79,11 +79,9 @@ flowchart TB
 | [GEMM 策略选择](experiments/03_v3_3_gemm_cost_model/eval_gemm_policies.py) | `mlp_decode_m4` | 图回放，`linear-util` → `work` | 139.1 → 82.2 μs | **1.69×** |
 | [Bias + ReLU + Cast 融合](experiments/03_v3_3_gemm_cost_model/eval_bias_relu_cast_ablation.py) | `mlp_2048` | 图回放，将独立 Cast 并入 Bias + ReLU | 265.5 → 248.7 μs | 1.07× |
 
-**权重预打包改变了 GEMM 的执行路径。** 对符合条件的 FP16 Linear，编译器提前将静态权重从 `[N, K]` 重排为 `[K, N]`。Nsight Systems 记录确认，前两组实验中的 GEMM 从转置读取权重的 Tiled Kernel 切换到了 Tensor Core Kernel。加速比以项目自身的 FP16 Tiled 实现为基线。
+**权重预打包改变 GEMM 的执行路径**：对符合条件的 FP16 Linear，编译器提前将静态权重从 `[N, K]` 重排为 `[K, N]`。Nsight Systems 记录确认，前两组实验中的 GEMM 从转置读取权重的 Tiled Kernel 切换到了 Tensor Core Kernel。加速比以项目自身的 FP16 Tiled 实现为基线。
 
-**GEMM 分发默认采用 `work`。** 评估覆盖 30 个矩阵形状和 4 个整图模型。在 27 个验证与诊断样本上，以每个形状实测更快的路径为基准，`work` 累计多耗时 22.0 μs，按 Tile 覆盖率线性惩罚的 `linear-util` 多耗时 190.9 μs。回归样本 `dec_m1_4096` 的 Tile 覆盖率仅 1.56%，WMMA 路径仍取得 4.53× 单层加速。
-
-CUDA Graph 的收益也随模型变化。同一实验中，`mlp_small` 逐个提交算子的延迟波动较大（45.4～86.1 μs），而以大矩阵乘法为主的 `linear_2048` 开启回放后从 624.7 μs 升至 640.0 μs。
+**GEMM 分发默认采用 `work`**：评估覆盖 30 个矩阵形状和 4 个整图模型。在 27 个验证与诊断样本上，以每个形状实测更快的路径为基准，`work` 累计多耗时 22.0 μs，按 Tile 覆盖率线性惩罚的 `linear-util` 多耗时 190.9 μs。回归样本 `dec_m1_4096` 的 Tile 覆盖率仅 1.56%，WMMA 路径仍取得 4.53× 单层加速。
 
 ### 显存规划与融合
 
