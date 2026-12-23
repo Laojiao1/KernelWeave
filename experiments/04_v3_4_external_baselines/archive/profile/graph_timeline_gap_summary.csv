@@ -1,0 +1,7 @@
+tag,model,variant,total_kerns_captured,steady_replays,ops_per_replay,median_busy_us,median_span_us,median_intra_gap_us,median_inter_replay_gap_us,steady_window_avg_replay_us,steady_window_busy_pct
+e2e_mlp_512_kw_v3_graph,mlp_512,kw_v3_graph,160,20,5,34.6880,35.3600,0.6880,2.1440,37.9556,91.89
+e2e_mlp_512_pt_graph,mlp_512,pt_graph,60,20,3,29.9700,36.2905,5.2330,4.2240,54.9971,54.63
+e2e_swiglu_kw_v3_graph,swiglu_ffn_res,kw_v3_graph,224,20,7,10.7200,11.7440,0.9920,3.2000,16.0128,66.90
+e2e_swiglu_pt_graph,swiglu_ffn_res,pt_graph,120,20,6,7.6470,8.4790,0.8640,1.8240,10.7206,71.69
+e2e_linear_2048_kw_v3_graph,linear_2048,kw_v3_graph,64,20,2,614.9630,615.1230,0.1600,2.9440,644.5201,99.50
+e2e_linear_2048_pt_graph,linear_2048,pt_graph,40,20,2,489.5140,489.6740,0.1600,6.7840,501.5632,98.38

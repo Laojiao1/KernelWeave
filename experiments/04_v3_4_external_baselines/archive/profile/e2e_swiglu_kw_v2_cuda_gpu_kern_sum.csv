@@ -1,0 +1,7 @@
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+71.6,284324,93,3057.2,2496.0,2432,5728,785.2,"void kw::runtime::<unnamed>::gemm_tensor_core_small_kernel<(bool)1>(const __half *, const __half *, float *, int, int, int)"
+6.1,24256,31,782.5,768.0,736,1280,93.8,"kw::runtime::<unnamed>::mul_fp32_kernel(const float *, const float *, float *, long)"
+6.0,23872,31,770.1,768.0,736,1280,96.0,"kw::runtime::<unnamed>::silu_fp32_kernel(const float *, float *, long)"
+5.6,22144,31,714.3,704.0,672,896,37.3,"kw::runtime::<unnamed>::add_fp32_kernel(const float *, const float *, float *, long)"
+5.6,22112,31,713.3,704.0,672,1120,76.7,"kw::runtime::<unnamed>::cast_f32_to_f16_kernel(const float *, __half *, long)"
+5.2,20577,31,663.8,672.0,640,896,46.0,"kw::runtime::<unnamed>::cast_f16_to_f32_kernel(const __half *, float *, long)"

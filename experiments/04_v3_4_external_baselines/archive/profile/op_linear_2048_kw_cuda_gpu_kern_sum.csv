@@ -1,0 +1,3 @@
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+99.7,159257784,291,547277.6,531902.0,527294,867131,63477.3,"void kw::runtime::<unnamed>::gemm_tensor_core_kernel<(bool)1>(const __half *, const __half *, float *, int, int, int)"
+0.3,508861,1,508861.0,508861.0,508861,508861,0.0,void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_f16_64x256_32x4_nn_align8>(T1::Params)

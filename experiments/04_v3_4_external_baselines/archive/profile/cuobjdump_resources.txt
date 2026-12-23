@@ -1,0 +1,102 @@
+
+Fatbin ptx code:
+================
+arch = sm_120
+code version = [8,7]
+host = linux
+compile_size = 64bit
+compressed
+ptxasOptions = 
+
+Fatbin elf code:
+================
+arch = sm_120
+code version = [1,8]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:0
+ Function _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c20gemm_v1_tiled_kernelI6__halfEEvPKT_S6_Pfiii:
+  REG:40 STACK:0 SHARED:9216 LOCAL:0 CONSTANT[0]:932 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c32gemm_v1_tiled_transpose_b_kernelI6__halfEEvPKT_S6_Pfiii:
+  REG:40 STACK:0 SHARED:9216 LOCAL:0 CONSTANT[0]:932 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c23gemm_tensor_core_kernelILb0EEEvPK6__halfS5_Pfiii:
+  REG:127 STACK:0 SHARED:25600 LOCAL:0 CONSTANT[0]:932 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c23gemm_tensor_core_kernelILb1EEEvPK6__halfS5_Pfiii:
+  REG:96 STACK:0 SHARED:34816 LOCAL:0 CONSTANT[0]:932 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c29gemm_tensor_core_small_kernelILb0EEEvPK6__halfS5_Pfiii:
+  REG:80 STACK:0 SHARED:13312 LOCAL:0 CONSTANT[0]:932 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c29gemm_tensor_core_small_kernelILb1EEEvPK6__halfS5_Pfiii:
+  REG:64 STACK:0 SHARED:18432 LOCAL:0 CONSTANT[0]:932 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c20gemm_v1_tiled_kernelIfEEvPKT_S5_Pfiii:
+  REG:40 STACK:0 SHARED:9216 LOCAL:0 CONSTANT[0]:932 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c32gemm_v1_tiled_transpose_b_kernelIfEEvPKT_S5_Pfiii:
+  REG:40 STACK:0 SHARED:9216 LOCAL:0 CONSTANT[0]:932 TEXTURE:0 SURFACE:0 SAMPLER:0
+
+Fatbin ptx code:
+================
+arch = sm_120
+code version = [8,7]
+host = linux
+compile_size = 64bit
+compressed
+ptxasOptions = 
+
+Fatbin elf code:
+================
+arch = sm_120
+code version = [1,8]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7020silu_mul_fp32_kernelEPKfS3_Pfl:
+  REG:16 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7015add_fp32_kernelEPKfS3_Pfl:
+  REG:12 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7015mul_fp32_kernelEPKfS3_Pfl:
+  REG:12 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7016silu_fp32_kernelEPKfPfl:
+  REG:16 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:920 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7032bias_relu_cast_f32_to_f16_kernelEPKfS3_P6__halfii:
+  REG:16 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7021bias_relu_fp32_kernelEPKfS3_Pfii:
+  REG:16 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7022cast_f16_to_f32_kernelEPK6__halfPfl:
+  REG:10 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:920 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7022cast_f32_to_f16_kernelEPKfP6__halfl:
+  REG:8 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:920 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7016relu_fp32_kernelEPKfPfl:
+  REG:10 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:920 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7020bias_add_fp32_kernelEPKfS3_Pfii:
+  REG:16 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+
+Fatbin ptx code:
+================
+arch = sm_120
+code version = [8,7]
+host = linux
+compile_size = 64bit
+compressed
+ptxasOptions = 
+
+Fatbin elf code:
+================
+arch = sm_120
+code version = [1,8]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:0
+ Function _ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72020softmax_block_kernelI6__halfEEvPKT_PS4_ii:
+  REG:29 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:920 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72020softmax_block_kernelIfEEvPKT_PS3_ii:
+  REG:29 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:920 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72021softmax_online_kernelEPKfPfii:
+  REG:38 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:920 TEXTURE:0 SURFACE:0 SAMPLER:0

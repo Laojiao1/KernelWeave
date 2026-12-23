@@ -1,6 +1,6 @@
 # KernelWeave
 
-> **正在开发中 · V3.3 已完成**　下一阶段将对比 cuBLAS、cuBLASLt 和 PyTorch Eager。
+> **正在开发中 · V3.4 已完成**　下一阶段将让 FX 和 ONNX 共用计算图构建逻辑。
 
 KernelWeave 是面向 NVIDIA GPU 的静态推理图 AOT 编译器，基于 C++、MLIR 和 CUDA 实现。它在编译期决定哪些算子可以融合、权重如何布局、每层 GEMM 选用哪个 CUDA Kernel，以及哪些中间张量可以复用同一段显存。
 
@@ -63,9 +63,8 @@ flowchart TB
 | `mlp_decode_m4` | `[4,1024] → [4,1025] → [4,67]` | 用 4 行输入模拟解码阶段的窄矩阵，验证首层分发决策对整图的影响。 |
 | `mlp_2048` | `[2048,1024] → [2048,1024] → [2048,512]` | 隐藏层 FP32 激活占 8 MiB，测试融合后省去中间读写的收益。 |
 | `swiglu_ffn_res_128` | `[128,128] → 两路 [128,256] → [128,128]` | SwiGLU 的门控分支与上投影分支相乘，下投影后加回原输入，验证多分支显存复用。 |
+| `linear_softmax_2048` | `[32,512] → [32,2048]` | 无偏置 Linear 后沿最后一维执行 Softmax，观察窄矩阵与归一化的整图开销。 |
 | `terminal_linear_relu_f16` | `[128,128] → [128,256]` | 单层 Linear 接 ReLU，验证融合算子能否直接写入外部 FP16 输出缓冲区。 |
-
-另用单层 GEMM 样本 `dec_m1_4096` 做回归验证。输入只有 1 行，权重为 `[4096,4096]`，用于检查评分策略是否会低估极窄矩阵的 WMMA 收益。
 
 ### 推理延迟
 
@@ -79,10 +78,6 @@ flowchart TB
 | [GEMM 策略选择](experiments/03_v3_3_gemm_cost_model/eval_gemm_policies.py) | `mlp_decode_m4` | 图回放，`linear-util` → `work` | 139.1 → 82.2 μs | **1.69×** |
 | [Bias + ReLU + Cast 融合](experiments/03_v3_3_gemm_cost_model/eval_bias_relu_cast_ablation.py) | `mlp_2048` | 图回放，将独立 Cast 并入 Bias + ReLU | 265.5 → 248.7 μs | 1.07× |
 
-**权重预打包改变 GEMM 的执行路径**：对符合条件的 FP16 Linear，编译器提前将静态权重从 `[N, K]` 重排为 `[K, N]`。Nsight Systems 记录确认，前两组实验中的 GEMM 从转置读取权重的 Tiled Kernel 切换到了 Tensor Core Kernel。加速比以项目自身的 FP16 Tiled 实现为基线。
-
-**GEMM 分发默认采用 `work`**：评估覆盖 30 个矩阵形状和 4 个整图模型。在 27 个验证与诊断样本上，以每个形状实测更快的路径为基准，`work` 累计多耗时 22.0 μs，按 Tile 覆盖率线性惩罚的 `linear-util` 多耗时 190.9 μs。回归样本 `dec_m1_4096` 的 Tile 覆盖率仅 1.56%，WMMA 路径仍取得 4.53× 单层加速。
-
 ### 显存规划与融合
 
 | 模型 | 优化方式 | Workspace 容量 | 降幅 |
@@ -93,9 +88,36 @@ flowchart TB
 | `mlp_2048` | 在复用基础上融合 Bias + ReLU + Cast | 16 → 12 MiB | 25% |
 | [`terminal_linear_relu_f16`](tests/e2e/test_v3_3_bias_relu_cast_e2e.py) | 融合后直接写入外部 FP16 输出缓冲区 | 256 → 128 KiB | **50%** |
 
-Workspace 只统计模型需要的临时缓冲区。融合和显存复用的收益取决于计算图。例如 SwiGLU 的 SiLU + Mul 融合将计算操作从 8 个减至 7 个，复用后的 Workspace 仍为 384 KiB。
+## 外部基线对标
 
-`mlp_small` 开启 Bias + ReLU + Cast 融合后，Workspace 减少 25%，但整图延迟中位数上升 7.47%。融合后 6 轮测量的延迟中位数在 11.9～17.5 μs 之间波动，回退原因尚未确定。该融合默认关闭。
+在同一张 RTX 5060 Laptop GPU 上，先比较相同输入、输出精度下的单次矩阵乘法，再用相同权重和输入运行完整模型。以下延迟均取预热后 CUDA Event 计时结果的中位数，单位为 μs。[实验档案](experiments/04_v3_4_external_baselines/archive/README.md) 包含复现命令、逐轮数据和 Nsight Systems 记录。
+
+### 单算子与 cuBLAS、cuBLASLt 对比
+
+输入和权重为 FP16，累加和输出为 FP32。各路径均使用 CUDA Graph 回放。cuBLAS 和 cuBLASLt 各测 KN、NK 两种权重布局，按每个形状的 10 轮中位数选出最快外部路径。cuBLASLt 只取默认启发式返回的一个候选，Workspace 上限为 32 MiB。
+
+| 样本 | M × N × K | KernelWeave | 最快外部路径 | 外部延迟 | 吞吐量达成率 |
+| --- | --- | ---: | --- | ---: | ---: |
+| `mlp_small_l1` | 128 × 256 × 128 | 9.55 | cuBLAS NK | 9.01 | 94.4% |
+| `mlp_odd_l1` | 37 × 259 × 131 | 9.99 | cuBLASLt NK | 8.71 | 87.2% |
+| `mlp_512_l1` | 512 × 512 × 512 | 16.42 | cuBLASLt KN | 17.33 | 105.5% |
+| `linear_2048` | 2048 × 2048 × 2048 | 551.92 | cuBLASLt NK | 504.27 | 91.4% |
+| `decode_m1` | 1 × 4096 × 4096 | 230.88 | cuBLAS NK | 103.05 | 44.6% |
+| `decode_m4` | 4 × 1025 × 1024 | 39.41 | cuBLASLt KN | 14.07 | 35.7% |
+| `decode_m16` | 16 × 4096 × 4096 | 215.12 | cuBLASLt NK | 44.15 | 20.5% |
+
+### 整图与 PyTorch 对比
+
+KernelWeave 使用静态显存复用和 CUDA Graph，沿用 `work` 策略，关闭 Bias + ReLU + Cast 融合。PyTorch 原生模型的激活和输出为 FP16，KernelWeave 保留 FP32 中间计算和输出，按需插入 Cast。表中比较两套执行流程，精度转换的位置有所不同。
+
+| 模型 | V2 配置 | KernelWeave 回放 | PyTorch Eager | PyTorch 回放 | 相对 Eager 加速比 | 相对 PyTorch 回放加速比 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mlp_small` | 42.75 | 12.80 | 38.19 | 11.31 | 2.98× | 0.88× |
+| `mlp_odd` | 57.45 | 24.00 | 57.75 | 12.91 | 2.41× | 0.54× |
+| `mlp_512` | 61.60 | 38.20 | 56.49 | 47.38 | 1.48× | **1.24×** |
+| `linear_2048` | 680.25 | 638.05 | 522.30 | 515.30 | 0.82× | 0.81× |
+| `swiglu_ffn_res` | 92.40 | 17.00 | 65.49 | 13.65 | **3.85×** | 0.80× |
+| `linear_softmax_2048` | 33.15 | 25.75 | 23.13 | 14.51 | 0.90× | 0.56× |
 
 ## 快速上手
 
@@ -208,6 +230,5 @@ bash scripts/01_env.sh python3 tools/kwc.py examples/04_mlp_2layer_fp16_nk.mlir 
 
 ## 后续计划
 
-- **V3.4 · 性能归因与外部对标**　单算子对比 cuBLAS / cuBLASLt，整图对比 PyTorch Eager，分析不同模型的性能瓶颈。
 - **V3.5 · FX 与 ONNX 双前端**　共享计算图构建逻辑，支持部分 ONNX 算子，交叉验证两个前端的数值结果与独立 C++ 部署。
 - **V3.6 · 可选实验**　探索将偏置和激活计算融合到 GEMM 的结果写回阶段。

@@ -1,0 +1,111 @@
+=== gemm_kernels.cu ===
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c20gemm_v1_tiled_kernelI6__halfEEvPKT_S6_Pfiii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c20gemm_v1_tiled_kernelI6__halfEEvPKT_S6_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 11.865 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c32gemm_v1_tiled_transpose_b_kernelI6__halfEEvPKT_S6_Pfiii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c32gemm_v1_tiled_transpose_b_kernelI6__halfEEvPKT_S6_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 4.592 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c23gemm_tensor_core_kernelILb0EEEvPK6__halfS5_Pfiii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c23gemm_tensor_core_kernelILb0EEEvPK6__halfS5_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 127 registers, used 1 barriers, 24576 bytes smem
+ptxas info    : Compile time = 27.651 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c23gemm_tensor_core_kernelILb1EEEvPK6__halfS5_Pfiii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c23gemm_tensor_core_kernelILb1EEEvPK6__halfS5_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 96 registers, used 1 barriers, 33792 bytes smem
+ptxas info    : Compile time = 10.273 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c29gemm_tensor_core_small_kernelILb0EEEvPK6__halfS5_Pfiii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c29gemm_tensor_core_small_kernelILb0EEEvPK6__halfS5_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 1 barriers, 12288 bytes smem
+ptxas info    : Compile time = 17.243 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c29gemm_tensor_core_small_kernelILb1EEEvPK6__halfS5_Pfiii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c29gemm_tensor_core_small_kernelILb1EEEvPK6__halfS5_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 17408 bytes smem
+ptxas info    : Compile time = 17.084 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c20gemm_v1_tiled_kernelIfEEvPKT_S5_Pfiii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c20gemm_v1_tiled_kernelIfEEvPKT_S5_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 4.588 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c32gemm_v1_tiled_transpose_b_kernelIfEEvPKT_S5_Pfiii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime48_GLOBAL__N__d6e2b911_15_gemm_kernels_cu_dfecf13c32gemm_v1_tiled_transpose_b_kernelIfEEvPKT_S5_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 3.948 ms
+=== elemwise_kernels.cu ===
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7020silu_mul_fp32_kernelEPKfS3_Pfl' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7020silu_mul_fp32_kernelEPKfS3_Pfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compile time = 4.952 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7015add_fp32_kernelEPKfS3_Pfl' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7015add_fp32_kernelEPKfS3_Pfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 12 registers, used 0 barriers
+ptxas info    : Compile time = 1.164 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7015mul_fp32_kernelEPKfS3_Pfl' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7015mul_fp32_kernelEPKfS3_Pfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 12 registers, used 0 barriers
+ptxas info    : Compile time = 1.055 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7016silu_fp32_kernelEPKfPfl' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7016silu_fp32_kernelEPKfPfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compile time = 3.714 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7032bias_relu_cast_f32_to_f16_kernelEPKfS3_P6__halfii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7032bias_relu_cast_f32_to_f16_kernelEPKfS3_P6__halfii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compile time = 3.962 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7021bias_relu_fp32_kernelEPKfS3_Pfii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7021bias_relu_fp32_kernelEPKfS3_Pfii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compile time = 3.275 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7022cast_f16_to_f32_kernelEPK6__halfPfl' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7022cast_f16_to_f32_kernelEPK6__halfPfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 10 registers, used 0 barriers
+ptxas info    : Compile time = 0.895 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7022cast_f32_to_f16_kernelEPKfP6__halfl' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7022cast_f32_to_f16_kernelEPKfP6__halfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 8 registers, used 0 barriers
+ptxas info    : Compile time = 0.866 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7016relu_fp32_kernelEPKfPfl' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7016relu_fp32_kernelEPKfPfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 10 registers, used 0 barriers
+ptxas info    : Compile time = 0.781 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7020bias_add_fp32_kernelEPKfS3_Pfii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime52_GLOBAL__N__ed117ec6_19_elemwise_kernels_cu_00c10b7020bias_add_fp32_kernelEPKfS3_Pfii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compile time = 3.114 ms
+=== softmax_kernels.cu ===
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72020softmax_block_kernelI6__halfEEvPKT_PS4_ii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72020softmax_block_kernelI6__halfEEvPKT_PS4_ii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 29 registers, used 1 barriers
+ptxas info    : Compile time = 12.383 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72020softmax_block_kernelIfEEvPKT_PS3_ii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72020softmax_block_kernelIfEEvPKT_PS3_ii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 29 registers, used 1 barriers
+ptxas info    : Compile time = 10.813 ms
+ptxas info    : Compiling entry function '_ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72021softmax_online_kernelEPKfPfii' for 'sm_120'
+ptxas info    : Function properties for _ZN2kw7runtime51_GLOBAL__N__5ecb48cd_18_softmax_kernels_cu_4fd0e72021softmax_online_kernelEPKfPfii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers
+ptxas info    : Compile time = 23.701 ms

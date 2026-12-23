@@ -1,0 +1,5 @@
+Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+98.0,9921988,1,9921988.0,9921988.0,9921988,9921988,0.0,cudaStreamSynchronize
+1.8,182630,20,9131.5,5666.0,4088,55275,11376.6,cudaGraphLaunch
+0.1,10371,20,518.5,190.5,140,5831,1263.6,cudaStreamIsCapturing
+0.1,6472,1,6472.0,6472.0,6472,6472,0.0,cuProfilerStart
