@@ -2,9 +2,11 @@
 
 > **V3 已完成 · V3.5**　支持从 PyTorch FX 和 ONNX 导入静态计算图，编译为可由独立 C++ 进程运行的模型包。
 
-KernelWeave 是面向 NVIDIA GPU 的静态推理图 AOT 编译器，基于 C++、MLIR 和 CUDA 实现。它在编译期决定哪些算子可以融合、权重如何布局、每层 GEMM 选用哪个 CUDA Kernel，以及哪些中间张量可以复用同一段显存。
+## 项目介绍
 
-已验证两层 MLP、带残差连接的 SwiGLU FFN 和 Linear + Softmax 等模型。C++ 推理依赖 KernelWeave CUDA 运行库和 CUDA 环境，无需 Python、PyTorch、ONNX Runtime 或 MLIR 工具链。
+**KernelWeave** 是基于 C++17、MLIR 18 与 CUDA 构建的端到端静态推理图 AOT 编译器，面向 NVIDIA GPU，支持 PyTorch FX 与 ONNX 双前端导入，通过自定义 `kw` 和 `kw_rt` 方言实现从计算图优化、显存规划到 LLVM 代码生成的完整编译链。
+
+核心优化包括多分支安全的算子融合、编译期权重预打包、WMMA/Tiled GEMM 静态分发，以及基于 SSA 活跃区间的显存复用。后端采用无 cuBLAS/ATen 依赖的自研 CUDA Kernel 库，生成可独立部署的 `model.so` 与权重包，通过统一 C ABI 支持纯 C++ CUDA Graph 回放及 PyTorch 零拷贝调用。
 
 ## 项目架构
 
@@ -48,26 +50,13 @@ flowchart TB
 
 ## 已实现的核心能力
 
-- **FX 与 ONNX 双前端**　[FX 前端](frontend/export_fx.py) 和 [ONNX 前端](frontend/export_onnx.py) 解析各自的计算图，通过[共享构建器](frontend/kw_builder.py) 生成同一套 `kw` 方言，复用后续的图优化、显存规划和代码生成流程。
+- **FX 与 ONNX 双前端**：基于共享 [KwIRBuilder](frontend/kw_builder.py) 将 PyTorch FX 与 ONNX（opset 17）静态图统一转换为 `kw` IR，复用后续编译管线。
+
 - **自定义 MLIR 方言与多级降级**：用 `kw` 表达张量计算和多分支依赖，用 `kw_rt` 显式表达设备缓冲区、权重和 CUDA Stream，再降级到 LLVM。
 - **混合精度与图融合**：显式表示 FP16/FP32 转换，支持 Bias + ReLU、Bias + ReLU + Cast、SiLU + Mul 融合。改写前检查精度和消费者数量，保留其他分支仍需使用的中间结果。
 - **权重预打包与算子分发**：按矩阵形状和布局选择 Tiled 或 WMMA GEMM。预打包与分发共用[评分策略](include/KernelWeave/Common/GemmDispatchPolicy.h)，支持 `work`、`linear-util` 和 `power-util`。Softmax 支持 Online 与通用 Block 两条路径。
 - **编译期显存规划**：[PlanMemoryPass](lib/Transforms/PlanMemoryPass.cpp) 根据 SSA 最后一次使用确定缓冲区生命周期，以 First-Fit 分配 256 字节对齐的地址，支持动态分配、线性预分配和生命周期复用。
 - **独立部署与 GPU 执行**：C++ 执行器支持 CUDA Graph 捕获与回放。[Python 执行器](tools/kw_py_runner.py) 可通过 `ctypes` 直接传入 PyTorch CUDA 张量的设备指针和流句柄。
-
-## 双前端支持范围与验证
-
-两个前端均面向固定形状的 FP16/FP32 推理图。ONNX 前端限定 opset 17，支持以下计算。
-
-- 线性层支持二维 `MatMul` 和常量权重的 `Gemm`，可折叠二维常量转置。`Gemm` 支持 `transB=0/1`，要求 `transA=0`、`alpha=1`，若有偏置则须为一维常量且 `beta=1`。
-- `Add` 支持一维常量偏置和同形状残差，`Mul` 支持同形状激活相乘。仅当 `Sigmoid(x)` 的结果只被用于乘以原输入且未作为图输出时，前端才将该模式识别为 SiLU。
-- 还支持 `Relu`、FP16/FP32 之间的 `Cast` 和二维张量末维 `Softmax`。独立 Sigmoid、通用广播、运行期转置和同一权重同时按 KN、NK 两种布局使用均会被拒绝。
-
-GEMM 在 FP32 中累加并写出结果，中间激活可继续保留 FP32。若源图明确要求把 FP16 结果转为 FP32，前端会在该分支先保留 FP16 舍入。模型出口默认沿用当前计算类型，也可通过两个导出函数的 `output_dtype` 指定 `"f16"` 或 `"f32"`。
-
-[双前端端到端测试](tests/e2e/test_v3_5_dual_frontend_e2e.py) 使用同一份 PyTorch 模型、权重和输入，分别经 FX 和 ONNX 生成部署包。在 RTX 5060 Laptop GPU 上，七组模型的两条路径均得到逐字节一致的输出张量和打包权重。ONNX 路径相对 ONNX Runtime CPU 参考输出的最大绝对误差为 `2.440e-4`。显式舍入另用手算和 ONNX `ReferenceEvaluator` 校验。
-
-以 SwiGLU 的门控分支为例，ONNX 导出器可以直接给出 `[128,256]` 的 KN 权重，也可以保留 `[256,128]` 的 NK 权重和一次转置。后一种情况下，前端将转置折叠到矩阵乘法的布局属性中，编译器再离线预打包。两个样例最终都使用 KN 权重和 384 KiB Workspace。
 
 ## 优化实测
 
@@ -144,36 +133,44 @@ KernelWeave 使用静态显存复用和 CUDA Graph，沿用 `work` 策略，关�
 
 ## 快速上手
 
-当前开发环境为 WSL2 Ubuntu、LLVM/MLIR 18、CUDA Toolkit 12.8、CMake 和 Ninja。[环境脚本](scripts/01_env.sh) 使用本地工具链路径，首次构建前请核对 `cmake_bin`、LLVM 和 CUDA 安装位置。[运行库](runtime/CMakeLists.txt) 当前面向 `sm_120` 构建。
+开发环境如下：
 
-在项目根目录执行以下命令，构建并测试编译器与运行库，然后编译运行[两层 FP16 MLP](examples/04_mlp_2layer_fp16_nk.mlir)。
+| 组件 | 版本 |
+| --- | --- |
+| 操作系统与 GPU | WSL2 Ubuntu 20.04.6 LTS · RTX 5060 Laptop GPU（`sm_120`，Driver 576.65） |
+| LLVM / MLIR | 18.1.8 |
+| CUDA Toolkit | 12.8.61 |
+| C++ 编译器 | g++ 9.4.0 |
+| 构建工具 | CMake 3.28.6、Ninja 1.10.0 |
+| 前端 Python（按需） | Python 3.10.20、PyTorch 2.11.0+cu128、NumPy 2.2.6、ONNX 1.23.2、ONNX Runtime 1.23.2 |
+
+[环境脚本](scripts/01_env.sh) 使用本地工具链路径，首次构建前请核对 `cmake_bin`、LLVM 和 CUDA 安装位置。[运行库](runtime/CMakeLists.txt) 当前面向 `sm_120` 构建。
+
+在项目根目录构建并运行 MLIR、CUDA Runtime 和 C++ 端到端测试：
 
 ```bash
-# 1. 构建并运行 MLIR、CUDA Runtime 和 C++ 端到端测试
 bash scripts/02_build_and_check.sh
+```
 
-# 2. 生成演示权重，编译模型并保存各阶段 IR
+若未安装 PyTorch/ONNX，也可直接用 `tools/kwc.py` 配合 `--init-seed` 编译 [`examples/`](examples/) 下的手写 MLIR：
+
+```bash
+# 生成演示权重，编译模型并保存各阶段 IR
 bash scripts/01_env.sh python3 tools/kwc.py examples/04_mlp_2layer_fp16_nk.mlir \
     --init-seed 42 --prepack --fuse-bias-relu --plan-memory-mode=reuse \
     --out-dir build/demo_mlp_fp16 --dump-ir-dir build/demo_mlp_fp16/ir
 
-# 3. 用独立 C++ 进程运行模型，测量 CUDA Graph 回放延迟
+# 用独立 C++ 进程运行模型，并测量 CUDA Graph 回放延迟
 ./build/runtime/kw-run --model-dir build/demo_mlp_fp16 \
     --cuda-graph --warmup 50 --iters 200 --rounds 7
 ```
 
-示例使用自动生成的输入。成功后可在 `[kw-run] PASS` 行查看 `plan=reuse`、`graph=1`、`ws=262144 B` 和延迟中位数。在 `build/demo_mlp_fp16/ir/` 下可对照 `*.kw.mlir` 中的 GEMM 候选与 `*.kw_rt.mlir` 中的缓冲区偏移。
-
-### 从 PyTorch 或 ONNX 运行模型
-
-完成上述构建后，在安装了 CUDA 版 PyTorch、NumPy、ONNX 和 ONNX Runtime 的 Python 环境中运行双前端测试。项目实测版本为 Python 3.10、PyTorch 2.11.0+cu128、NumPy 2.2.6、ONNX 和 ONNX Runtime 1.23.2。仅导入已有 ONNX 模型时，Python 侧只需 NumPy 和 ONNX。
+### 编译完整端到端独立测试模型
 
 ```bash
 # 在项目根目录运行，测试内部会调用隔离的编译环境
 python tests/e2e/test_v3_5_dual_frontend_e2e.py
 ```
-
-测试生成的模型、输入和参考输出位于 `build/e2e/v3_5_dual_frontend/`。下面用其中一个 SwiGLU 样例单独演示 ONNX 导入、AOT 编译和 C++ 回放。
 
 ```bash
 sample=build/e2e/v3_5_dual_frontend/fp16_swiglu_folded_kn
@@ -189,7 +186,39 @@ bash scripts/01_env.sh python3 tools/kwc.py "$demo/model.mlir" \
 cmp "$demo/out.bin" "$sample/out_eager.bin"
 ```
 
-`kw-run` 成功时应显示 `graph=1` 和 `ws=393216 B`。`cmp` 无输出且退出码为 0，表示回放结果与测试保存的普通前向输出逐字节一致。查看 `$sample/fx_out/model.mlir` 与 `$sample/onnx_out/model.mlir` 可对照两种前端的初始权重布局。部署时需确保动态链接器能找到 `libkernelweave_cuda_rt.so`，当前编译命令会把构建机的运行库目录写入模型的动态库搜索路径。
+`kw-run` 成功时应显示 `graph=1` 和 `ws=393216 B`。`cmp` 无输出且退出码为 0，表示回放结果与测试保存的普通前向输出逐字节一致
+
+查看 `$sample/fx_out/model.mlir` 与 `$sample/onnx_out/model.mlir` 可对照两种前端的初始权重布局
+
+部署时需确保动态链接器能找到 `libkernelweave_cuda_rt.so`，当前编译命令会把构建机的运行库目录写入模型的动态库搜索路径
+
+### 编译自定义模型
+
+#### 方式一：已有 ONNX 模型
+
+```bash
+# 导出 onnx
+python frontend/export_onnx.py model.onnx build/my_model
+
+# 编译打包并运行
+bash scripts/01_env.sh python3 tools/kwc.py build/my_model/model.mlir \
+    --weights-dir build/my_model/weights_raw --prepack --fuse-bias-relu --fuse-silu-mul \
+    --plan-memory-mode=reuse --out-dir build/my_model/pkg
+./build/runtime/kw-run --model-dir build/my_model/pkg --cuda-graph \
+    --input input.bin --output out.bin
+```
+
+#### 方式二：已有 PyTorch 模型
+
+```python
+from frontend.export_fx import export_fx_to_kw
+
+export_fx_to_kw(model.eval(), example_x, "build/my_model")
+# 导出后复用上面的 kwc.py 与 kw-run，或通过 KwModelRunner 零拷贝调用：
+# out = KwModelRunner("build/my_model/pkg", device="cuda").run(x_cuda)
+```
+
+注：`model.pt` 若仅存 state_dict，请先完成实例化和 load_state_dict
 
 ## 命令行参数
 

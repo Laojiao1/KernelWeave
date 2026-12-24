@@ -245,6 +245,8 @@ def run_dual_frontend_case(
 	# 路径 B：PyTorch -> torch.onnx.export -> export_onnx -> kwc.py -> model_B.so
 	onnx_path = case_dir / "model.onnx"
 	export_torch_to_onnx(model, x_cpu, onnx_path, do_constant_folding=do_constant_folding)
+
+	# FX 和 ONNX 是同一模型的两条独立前端，onnx_path 是 PyTorch 导出与 KW 导入之间的交界点
 	ox_mlir, ox_raw = export_onnx_to_kw(onnx_path, case_dir / "onnx_out")
 	m_ox, rt_ox = compile_with_kwc(ox_mlir, ox_raw, case_dir / "pkg_onnx", case_dir / "ir_onnx")
 

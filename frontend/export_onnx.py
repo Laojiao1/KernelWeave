@@ -157,7 +157,7 @@ def export_onnx_to_kw(
 	# 3) 预扫描消费者数量与 Sigmoid(x) * x -> kw.silu 模式。
 	producer_map: Dict[str, Tuple[int, onnx.NodeProto]] = {}
 	consumer_count: Dict[str, int] = {}
-	for idx, node in enumerate(graph.node):
+	for idx, node in enumerate(graph.node): # 遍历节点，把输出名和产生它的节点对应起来
 		for out_name in node.output:
 			if out_name:
 				producer_map[out_name] = (idx, node)
