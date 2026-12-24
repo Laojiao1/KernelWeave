@@ -97,7 +97,7 @@ def export_torch_to_onnx(
 	do_constant_folding: bool,
 ) -> None:
 	onnx_path.parent.mkdir(parents=True, exist_ok=True)
-	# PyTorch 2.11 默认 dynamo=True（依赖 onnxscript），显式走 legacy opset 17 路径。
+	# PyTorch 2.11 默认 dynamo=True（依赖 onnxscript），显式走 legacy opset 17 路径
 	with warnings.catch_warnings():
 		warnings.simplefilter("ignore", DeprecationWarning)
 		torch.onnx.export(

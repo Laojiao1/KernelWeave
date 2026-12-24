@@ -186,12 +186,6 @@ bash scripts/01_env.sh python3 tools/kwc.py "$demo/model.mlir" \
 cmp "$demo/out.bin" "$sample/out_eager.bin"
 ```
 
-`kw-run` 成功时应显示 `graph=1` 和 `ws=393216 B`。`cmp` 无输出且退出码为 0，表示回放结果与测试保存的普通前向输出逐字节一致
-
-查看 `$sample/fx_out/model.mlir` 与 `$sample/onnx_out/model.mlir` 可对照两种前端的初始权重布局
-
-部署时需确保动态链接器能找到 `libkernelweave_cuda_rt.so`，当前编译命令会把构建机的运行库目录写入模型的动态库搜索路径
-
 ### 编译自定义模型
 
 #### 方式一：已有 ONNX 模型

@@ -78,7 +78,7 @@ class KwIRBuilder:
 		self._used_symbols = set()
 		self._weight_sources: Dict[str, str] = {}
 		self._weight_decls: Dict[str, str] = {}
-		# 记录已声明权重的 (shape, dtype, layout)，防止同一符号名被不同语义重复覆盖。
+		# 记录已声明权重的 (shape, dtype, layout)，防止同一符号名被不同语义重复覆盖
 		self._weight_meta: Dict[str, Tuple[Tuple[int, ...], str, str]] = {}
 		self._input_sig_parts: List[str] = []
 		self._body_lines: List[str] = []
