@@ -1,0 +1,2 @@
+/profile_v3_4_nsys.sh text eol=lf
+/run_gemm_vs_cublas.sh text eol=lf

@@ -1,15 +1,22 @@
 # KernelWeave
 
-> **正在开发中 · V3.4 已完成**　下一阶段将让 FX 和 ONNX 共用计算图构建逻辑。
+> **V3 已完成 · V3.5**　支持从 PyTorch FX 和 ONNX 导入静态计算图，编译为可由独立 C++ 进程运行的模型包。
 
 KernelWeave 是面向 NVIDIA GPU 的静态推理图 AOT 编译器，基于 C++、MLIR 和 CUDA 实现。它在编译期决定哪些算子可以融合、权重如何布局、每层 GEMM 选用哪个 CUDA Kernel，以及哪些中间张量可以复用同一段显存。
 
-编译后的模型可由独立 C++ 进程加载运行，无需 Python、PyTorch 或 MLIR 工具链。当前支持固定形状的计算图，已验证两层 MLP、带残差连接的 SwiGLU FFN 和 Linear + Softmax 等模型。
+已验证两层 MLP、带残差连接的 SwiGLU FFN 和 Linear + Softmax 等模型。C++ 推理依赖 KernelWeave CUDA 运行库和 CUDA 环境，无需 Python、PyTorch、ONNX Runtime 或 MLIR 工具链。
 
 ## 项目架构
 
 ```mermaid
 flowchart TB
+    subgraph frontend["前端 · 静态图导入"]
+        PT["PyTorch nn.Module"] -->|torch.fx| FX["FX 前端"]
+        ONNX["ONNX 模型 · opset 17"] --> OX["ONNX 前端"]
+        FX --> BUILDER["共享 KwIRBuilder<br/>生成 model.mlir 与原始权重"]
+        OX --> BUILDER
+    end
+
     subgraph compile["编译期 · kwc.py / kw-opt"]
         KW["kw 图方言<br/>图校验 · 权重预打包 · 算子融合 · GEMM 分发"]
         KW --> RT["kw_rt 运行时方言<br/>缓冲区生命周期分析 · Workspace 规划"]
@@ -19,7 +26,8 @@ flowchart TB
         LLVM --> SO["model.so"]
     end
 
-    FX["PyTorch nn.Module"] -->|torch.fx 导出| KW
+    BUILDER -->|model.mlir| KW
+    BUILDER -->|原始权重| BIN
     IR["手写 MLIR"] --> KW
     BIN --> PKG["AOT 模型包"]
     META --> PKG
@@ -40,11 +48,26 @@ flowchart TB
 
 ## 已实现的核心能力
 
+- **FX 与 ONNX 双前端**　[FX 前端](frontend/export_fx.py) 和 [ONNX 前端](frontend/export_onnx.py) 解析各自的计算图，通过[共享构建器](frontend/kw_builder.py) 生成同一套 `kw` 方言，复用后续的图优化、显存规划和代码生成流程。
 - **自定义 MLIR 方言与多级降级**：用 `kw` 表达张量计算和多分支依赖，用 `kw_rt` 显式表达设备缓冲区、权重和 CUDA Stream，再降级到 LLVM。
 - **混合精度与图融合**：显式表示 FP16/FP32 转换，支持 Bias + ReLU、Bias + ReLU + Cast、SiLU + Mul 融合。改写前检查精度和消费者数量，保留其他分支仍需使用的中间结果。
 - **权重预打包与算子分发**：按矩阵形状和布局选择 Tiled 或 WMMA GEMM。预打包与分发共用[评分策略](include/KernelWeave/Common/GemmDispatchPolicy.h)，支持 `work`、`linear-util` 和 `power-util`。Softmax 支持 Online 与通用 Block 两条路径。
 - **编译期显存规划**：[PlanMemoryPass](lib/Transforms/PlanMemoryPass.cpp) 根据 SSA 最后一次使用确定缓冲区生命周期，以 First-Fit 分配 256 字节对齐的地址，支持动态分配、线性预分配和生命周期复用。
 - **独立部署与 GPU 执行**：C++ 执行器支持 CUDA Graph 捕获与回放。[Python 执行器](tools/kw_py_runner.py) 可通过 `ctypes` 直接传入 PyTorch CUDA 张量的设备指针和流句柄。
+
+## 双前端支持范围与验证
+
+两个前端均面向固定形状的 FP16/FP32 推理图。ONNX 前端限定 opset 17，支持以下计算。
+
+- 线性层支持二维 `MatMul` 和常量权重的 `Gemm`，可折叠二维常量转置。`Gemm` 支持 `transB=0/1`，要求 `transA=0`、`alpha=1`，若有偏置则须为一维常量且 `beta=1`。
+- `Add` 支持一维常量偏置和同形状残差，`Mul` 支持同形状激活相乘。仅当 `Sigmoid(x)` 的结果只被用于乘以原输入且未作为图输出时，前端才将该模式识别为 SiLU。
+- 还支持 `Relu`、FP16/FP32 之间的 `Cast` 和二维张量末维 `Softmax`。独立 Sigmoid、通用广播、运行期转置和同一权重同时按 KN、NK 两种布局使用均会被拒绝。
+
+GEMM 在 FP32 中累加并写出结果，中间激活可继续保留 FP32。若源图明确要求把 FP16 结果转为 FP32，前端会在该分支先保留 FP16 舍入。模型出口默认沿用当前计算类型，也可通过两个导出函数的 `output_dtype` 指定 `"f16"` 或 `"f32"`。
+
+[双前端端到端测试](tests/e2e/test_v3_5_dual_frontend_e2e.py) 使用同一份 PyTorch 模型、权重和输入，分别经 FX 和 ONNX 生成部署包。在 RTX 5060 Laptop GPU 上，七组模型的两条路径均得到逐字节一致的输出张量和打包权重。ONNX 路径相对 ONNX Runtime CPU 参考输出的最大绝对误差为 `2.440e-4`。显式舍入另用手算和 ONNX `ReferenceEvaluator` 校验。
+
+以 SwiGLU 的门控分支为例，ONNX 导出器可以直接给出 `[128,256]` 的 KN 权重，也可以保留 `[256,128]` 的 NK 权重和一次转置。后一种情况下，前端将转置折叠到矩阵乘法的布局属性中，编译器再离线预打包。两个样例最终都使用 KN 权重和 384 KiB Workspace。
 
 ## 优化实测
 
@@ -141,7 +164,32 @@ bash scripts/01_env.sh python3 tools/kwc.py examples/04_mlp_2layer_fp16_nk.mlir 
 
 示例使用自动生成的输入。成功后可在 `[kw-run] PASS` 行查看 `plan=reuse`、`graph=1`、`ws=262144 B` 和延迟中位数。在 `build/demo_mlp_fp16/ir/` 下可对照 `*.kw.mlir` 中的 GEMM 候选与 `*.kw_rt.mlir` 中的缓冲区偏移。
 
-如需从 PyTorch 模型开始，可在安装了 CUDA 版 PyTorch 的 Python 环境中运行 `python tests/e2e/test_v2_5_fx_e2e.py`，查看 [FX 导出](frontend/export_fx.py)、AOT 编译和 GPU 数值验证的完整流程。
+### 从 PyTorch 或 ONNX 运行模型
+
+完成上述构建后，在安装了 CUDA 版 PyTorch、NumPy、ONNX 和 ONNX Runtime 的 Python 环境中运行双前端测试。项目实测版本为 Python 3.10、PyTorch 2.11.0+cu128、NumPy 2.2.6、ONNX 和 ONNX Runtime 1.23.2。仅导入已有 ONNX 模型时，Python 侧只需 NumPy 和 ONNX。
+
+```bash
+# 在项目根目录运行，测试内部会调用隔离的编译环境
+python tests/e2e/test_v3_5_dual_frontend_e2e.py
+```
+
+测试生成的模型、输入和参考输出位于 `build/e2e/v3_5_dual_frontend/`。下面用其中一个 SwiGLU 样例单独演示 ONNX 导入、AOT 编译和 C++ 回放。
+
+```bash
+sample=build/e2e/v3_5_dual_frontend/fp16_swiglu_folded_kn
+demo=build/demo_onnx
+
+python frontend/export_onnx.py "$sample/model.onnx" "$demo"
+bash scripts/01_env.sh python3 tools/kwc.py "$demo/model.mlir" \
+    --weights-dir "$demo/weights_raw" --prepack --fuse-silu-mul \
+    --plan-memory-mode=reuse --out-dir "$demo/pkg" --dump-ir-dir "$demo/ir"
+
+./build/runtime/kw-run --model-dir "$demo/pkg" --cuda-graph \
+    --input "$sample/in.bin" --output "$demo/out.bin"
+cmp "$demo/out.bin" "$sample/out_eager.bin"
+```
+
+`kw-run` 成功时应显示 `graph=1` 和 `ws=393216 B`。`cmp` 无输出且退出码为 0，表示回放结果与测试保存的普通前向输出逐字节一致。查看 `$sample/fx_out/model.mlir` 与 `$sample/onnx_out/model.mlir` 可对照两种前端的初始权重布局。部署时需确保动态链接器能找到 `libkernelweave_cuda_rt.so`，当前编译命令会把构建机的运行库目录写入模型的动态库搜索路径。
 
 ## 命令行参数
 
@@ -156,7 +204,7 @@ bash scripts/01_env.sh python3 tools/kwc.py examples/04_mlp_2layer_fp16_nk.mlir 
 | --- | --- | --- |
 | `input_mlir` | 必填位置参数 | 输入的静态计算图文件，如 `examples/04_mlp_2layer_fp16_nk.mlir`。 |
 | `--out-dir <dir>` | 必填 | 指定 AOT 模型包的输出目录。 |
-| `--weights-dir <dir>` | 按需指定 | 按权重的 `source` 名称读取 `<source>.bin`。FX 导出的权重位于 `weights_raw/`。 |
+| `--weights-dir <dir>` | 按需指定 | 按权重的 `source` 名称读取 `<source>.bin`。FX 和 ONNX 前端均将原始权重写入 `weights_raw/`。 |
 | `--init-seed <int>` | 按需指定 | 用固定种子生成演示权重。模型含权重时需提供权重目录或种子，同时指定时优先读取目录。 |
 | `--dump-ir-dir <dir>` | 不导出 | 保存本次编译的 `*.kw.mlir`、`*.kw_rt.mlir` 和 `*.ll`。 |
 | `--keep-temps` | 关闭 | 在模型包目录中保留中间 MLIR、LLVM IR 和目标文件。 |
@@ -227,8 +275,3 @@ bash scripts/01_env.sh python3 tools/kwc.py examples/04_mlp_2layer_fp16_nk.mlir 
 可在输出中查看 `kw_rt.gemm` 的 `candidate`、`kw_rt.workspace_view` 的 `offset` 和函数的 `kw.workspace_bytes`。其他 MLIR 通用选项可用 `./build/compiler/bin/kw-opt --help` 查看。
 
 </details>
-
-## 后续计划
-
-- **V3.5 · FX 与 ONNX 双前端**　共享计算图构建逻辑，支持部分 ONNX 算子，交叉验证两个前端的数值结果与独立 C++ 部署。
-- **V3.6 · 可选实验**　探索将偏置和激活计算融合到 GEMM 的结果写回阶段。
