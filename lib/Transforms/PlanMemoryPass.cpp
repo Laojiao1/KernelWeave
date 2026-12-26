@@ -51,42 +51,69 @@ struct ActiveAlloc {
 	int64_t death = 0;
 };
 
-// 阶段 1：收集 alloc/dealloc 并基于实际最后一次 SSA 使用者计算闭区间 [birth, death]。
+// 阶段 1：收集 alloc/dealloc 并构建 reshape_view 根缓冲别名组，
+// 基于根缓冲与全部派生视图的真实最后使用者计算联合闭区间 [birth, death]。
 // 全程不硬编码具体计算算子名，新算子只要遵守 DPS 与显式 alloc 约定即可直接复用。
-static LogicalResult analyzeBufferLifetimes(func::FuncOp funcOp, // 待分析的函数
+static LogicalResult analyzeBufferLifetimes(func::FuncOp funcOp,
 	Value &wsArg,
 	SmallVectorImpl<kw_rt::AllocOp> &allocOps,
 	SmallVectorImpl<kw_rt::DeallocOp> &deallocOps,
 	SmallVectorImpl<BufferLifetime> &lifetimes) {
-	// 基本块检查：要求单基本块，因为当前的生命周期分析算法准备直接使用 IR 中的 Operation 顺序来表示时间
+	// 当前算法用单基本块内的 Operation 顺序表示时间，先拦住多基本块控制流。
 	if (funcOp.getBody().getBlocks().size() != 1)
 		return funcOp.emitOpError("kw-plan-memory requires a single-block function");
 
 	Block &entry = funcOp.getBody().front();
-	// 获取 workspace 参数
 	if (entry.getNumArguments() < 3 ||
 		!llvm::isa<kw_rt::WorkspaceType>(entry.getArgument(entry.getNumArguments() - 2).getType())) {
 		return funcOp.emitOpError("expected !kw_rt.workspace argument at position N-2");
 	}
 	wsArg = entry.getArgument(entry.getNumArguments() - 2);
 
-	llvm::DenseMap<Operation *, int64_t> opIndex; // 哈希映射：operation -> 它在基本块中的位置，用于快速判断缓冲使用者的位置
+	llvm::DenseMap<Operation *, int64_t> opIndex;
+	llvm::DenseMap<Value, size_t> allocToIndex;
+	// 仅记录由 kw_rt.reshape_view 产生的别名值到其底层根缓冲的映射；外部参数/权重视图不入 allocOps。
+	llvm::DenseMap<Value, Value> rootBuffer;
+	SmallVector<SmallVector<Value>> aliasGroups;
+
 	int64_t idx = 0;
 	for (Operation &op : entry.getOperations()) {
-		// 第一版仅支持扁平单基本块；遇到含嵌套 Region 的控制流直接 Fail-Fast。
 		if (op.getNumRegions() > 0)
 			return op.emitOpError("nested regions are not supported by kw-plan-memory");
-		opIndex[&op] = idx++; // 对每条 Operation 编号
+		opIndex[&op] = idx++;
+
 		if (auto allocOp = llvm::dyn_cast<kw_rt::AllocOp>(&op)) {
-			allocOps.push_back(allocOp); // 收集所有 alloc
+			size_t allocIdx = allocOps.size();
+			Value res = allocOp.getResult();
+			allocOps.push_back(allocOp);
+			allocToIndex[res] = allocIdx;
+			aliasGroups.push_back(SmallVector<Value>{res});
 		} else if (auto deallocOp = llvm::dyn_cast<kw_rt::DeallocOp>(&op)) {
-			deallocOps.push_back(deallocOp); // 收集所有 dealloc
+			deallocOps.push_back(deallocOp);
+		} else if (auto viewOp = llvm::dyn_cast<kw_rt::ReshapeViewOp>(&op)) {
+			Value src = viewOp.getInput();
+			// SSA 拓扑序保证 src 的定义先于 viewOp，直接查表即可 O(1) 折叠任意深度视图链。
+			Value root = rootBuffer.lookup(src);
+			if (!root)
+				root = src;
+			Value viewRes = viewOp.getResult();
+			rootBuffer[viewRes] = root;
+			auto allocIt = allocToIndex.find(root);
+			if (allocIt != allocToIndex.end())
+				aliasGroups[allocIt->second].push_back(viewRes);
 		}
-	} // 到这里，编译期已经直到需要规划哪几个缓冲，以及整个函数中每一个操作的位置
+	}
+
+	// 护栏：禁止对派生别名执行 dealloc，避免双重释放或误释放非根缓冲句柄。
+	for (kw_rt::DeallocOp deallocOp : deallocOps) {
+		if (deallocOp.getBuffer().getDefiningOp<kw_rt::ReshapeViewOp>())
+			return deallocOp.emitOpError("cannot dealloc a reshape_view alias directly");
+	}
 
 	lifetimes.reserve(allocOps.size());
-	for (kw_rt::AllocOp allocOp : allocOps) {
-		RankedTensorType tensorTy = allocOp.getResult().getType().getTensorType(); // 获取类型信息
+	for (size_t allocIdx = 0; allocIdx < allocOps.size(); ++allocIdx) {
+		kw_rt::AllocOp allocOp = allocOps[allocIdx];
+		RankedTensorType tensorTy = allocOp.getResult().getType().getTensorType();
 		if (!tensorTy || !tensorTy.hasStaticShape())
 			return allocOp.emitOpError("allocated buffer must have a static shape");
 		for (int64_t dim : tensorTy.getShape()) {
@@ -96,29 +123,39 @@ static LogicalResult analyzeBufferLifetimes(func::FuncOp funcOp, // 待分析的
 		if (!tensorTy.getElementType().isF32() && !tensorTy.getElementType().isF16())
 			return allocOp.emitOpError("allocated buffer only supports f32 or f16 element types");
 
-		const int64_t birth = opIndex[allocOp.getOperation()]; // 根据之前的哈希表，找到对应的 opIndex，即为 birth
-		int64_t death = birth; // 初始化 death，后续不断更新
+		const int64_t birth = opIndex[allocOp.getOperation()];
+		int64_t death = birth;
 
-		for (OpOperand &use : allocOp.getResult().getUses()) { // getUses() 返回 Operand 使用关系，每个 Operand 描述某个 Operation 的某个操作数位置对应当前 Value 的引用
-			Operation *user = use.getOwner(); // 从具体的操作数位置找到拥有它的 Operation，后续可以通过 user 找到该使用者位于整个函数的位置
-			// 不要把 V1/V2 插在 return 前的 kw_rt.dealloc 当作死亡时间，否则复用率归零
-			if (llvm::isa<kw_rt::DeallocOp>(user))
-				continue;
-			if (user->getBlock() != &entry)
-				return allocOp.emitOpError("allocated buffer escapes entry block");
-			if (llvm::isa<func::ReturnOp>(user))
-				return allocOp.emitOpError("allocated buffer cannot be returned directly");
-			// 护栏：若消费者产出新的 !kw_rt.buffer，可能是未分析的 reshape/subview 别名视图，直接拒绝。
-			for (Type resTy : user->getResultTypes()) {
-				if (llvm::isa<kw_rt::BufferType>(resTy)) {
-					return user->emitOpError(
-						"buffer-producing consumer (potential alias/view) is not supported by kw-plan-memory");
+		// 遍历根缓冲及其全部 reshape_view 派生值，将所有传递消费者的位置并入同一活跃区间。
+		for (Value aliasVal : aliasGroups[allocIdx]) {
+			for (OpOperand &use : aliasVal.getUses()) {
+				Operation *user = use.getOwner();
+				if (llvm::isa<kw_rt::DeallocOp>(user)) {
+					if (aliasVal != allocOp.getResult())
+						return user->emitOpError("cannot dealloc a reshape_view alias directly");
+					continue;
 				}
+				if (user->getBlock() != &entry)
+					return allocOp.emitOpError("allocated buffer escapes entry block");
+				// 错误仍挂在根 allocOp 上，保持与既有负例 test/kw-plan-memory-invalid.mlir 的诊断契约一致。
+				if (llvm::isa<func::ReturnOp>(user))
+					return allocOp.emitOpError("allocated buffer cannot be returned directly");
+				// reshape_view 自身不读写显存，但顺手更新 death 可覆盖无下游消费者的悬挂视图。
+				if (llvm::isa<kw_rt::ReshapeViewOp>(user)) {
+					death = std::max(death, opIndex[user]);
+					continue;
+				}
+				// 护栏：除 kw_rt.reshape_view 外，其他产出 !kw_rt.buffer 的消费者仍属未知别名，直接 Fail-Fast。
+				for (Type resTy : user->getResultTypes()) {
+					if (llvm::isa<kw_rt::BufferType>(resTy)) {
+						return user->emitOpError(
+							"buffer-producing consumer (potential alias/view) is not supported by kw-plan-memory");
+					}
+				}
+				death = std::max(death, opIndex[user]);
 			}
-			death = std::max(death, opIndex[user]);
 		}
 
-		// 保存缓冲大小与生命周期
 		lifetimes.push_back(BufferLifetime{
 			computeAlignedBufferBytes(tensorTy), birth, death
 		});

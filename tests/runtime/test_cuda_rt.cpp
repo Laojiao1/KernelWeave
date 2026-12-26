@@ -635,8 +635,12 @@ void run_v3_2_invalid_arg_cases(cudaStream_t stream) {
 		std::fprintf(stderr, "FAIL: softmax 1D should return KW_ERR_INVALID_ARG\n");
 		std::exit(1);
 	}
-	if (kw_rt_add(&d_2d_f16_a, &d_2d_f16_b, &d_2d_f16_b, stream) != KW_ERR_UNSUPPORTED) {
-		std::fprintf(stderr, "FAIL: add f16 should return KW_ERR_UNSUPPORTED\n");
+	if (kw_rt_add(&d_2d_f16_a, &d_2d_f32_a, &d_2d_f32_a, stream) != KW_ERR_UNSUPPORTED) {
+		std::fprintf(stderr, "FAIL: add mixed dtype should return KW_ERR_UNSUPPORTED\n");
+		std::exit(1);
+	}
+	if (kw_rt_silu_mul(&d_2d_f16_a, &d_2d_f32_a, &d_2d_f16_b, stream) != KW_ERR_UNSUPPORTED) {
+		std::fprintf(stderr, "FAIL: silu_mul mixed dtype should return KW_ERR_UNSUPPORTED\n");
 		std::exit(1);
 	}
 	if (kw_rt_mul(&d_2d_f32_a, &d_2d_f32_b, &d_2d_f32_a, stream) != KW_ERR_INVALID_ARG) {
@@ -646,6 +650,226 @@ void run_v3_2_invalid_arg_cases(cudaStream_t stream) {
 
 	std::printf("[PASS] %-28s (softmax 1D / add f16 / mul mismatch)\n", "v3_2_invalid_arg_guards");
 	cudaFree(d_buf);
+}
+
+KwTensorDesc make_nd_desc(void* ptr, KwDType dtype, const std::vector<int64_t>& shape) {
+	KwTensorDesc d{};
+	d.data = ptr;
+	d.rank = static_cast<int32_t>(shape.size());
+	d.dtype = dtype;
+	int64_t stride = 1;
+	for (int i = d.rank - 1; i >= 0; --i) {
+		d.sizes[i] = shape[i];
+		d.strides[i] = stride;
+		stride *= shape[i];
+	}
+	return d;
+}
+
+void run_transpose_cases(cudaStream_t stream) {
+	// 1. 2D FP32 奇数尺寸 [37, 259] -> [259, 37]
+	{
+		const int64_t M = 37, N = 259;
+		const size_t total = static_cast<size_t>(M * N);
+		std::vector<float> h_in(total), h_out(total, 0.0f);
+		for (size_t i = 0; i < total; ++i)
+			h_in[i] = static_cast<float>(i);
+
+		void *d_in = nullptr, *d_out = nullptr;
+		check_cuda(cudaMalloc(&d_in, total * sizeof(float)), "malloc tr2d in");
+		check_cuda(cudaMalloc(&d_out, total * sizeof(float)), "malloc tr2d out");
+		check_cuda(cudaMemcpyAsync(d_in, h_in.data(), total * sizeof(float),
+			cudaMemcpyHostToDevice, stream), "H2D tr2d");
+
+		KwTensorDesc in_d = make_nd_desc(d_in, KW_F32, {M, N});
+		KwTensorDesc out_d = make_nd_desc(d_out, KW_F32, {N, M});
+		const int32_t perm[2] = {1, 0};
+		check_ok(kw_rt_transpose(&in_d, &out_d, perm, stream), "transpose 2d f32");
+		check_cuda(cudaMemcpyAsync(h_out.data(), d_out, total * sizeof(float),
+			cudaMemcpyDeviceToHost, stream), "D2H tr2d");
+		check_cuda(cudaStreamSynchronize(stream), "sync tr2d");
+
+		for (int64_t r = 0; r < M; ++r) {
+			for (int64_t c = 0; c < N; ++c) {
+				if (h_out[static_cast<size_t>(c * M + r)] != h_in[static_cast<size_t>(r * N + c)]) {
+					std::fprintf(stderr, "FAIL: transpose 2d mismatch at (%lld,%lld)\n",
+						static_cast<long long>(r), static_cast<long long>(c));
+					std::exit(1);
+				}
+			}
+		}
+		cudaFree(d_in);
+		cudaFree(d_out);
+		std::printf("[PASS] %-28s (37x259 f32)\n", "transpose_2d_odd");
+	}
+
+	// 2. 3D FP32 [2, 2, 2] perm=[1, 2, 0] 反例 -> 必须精确得到 [0, 4, 1, 5, 2, 6, 3, 7]
+	{
+		std::vector<float> h_in = {0, 1, 2, 3, 4, 5, 6, 7};
+		std::vector<float> h_exp = {0, 4, 1, 5, 2, 6, 3, 7};
+		std::vector<float> h_out(8, -1.0f);
+		void *d_in = nullptr, *d_out = nullptr;
+		check_cuda(cudaMalloc(&d_in, 8 * sizeof(float)), "malloc tr3d in");
+		check_cuda(cudaMalloc(&d_out, 8 * sizeof(float)), "malloc tr3d out");
+		check_cuda(cudaMemcpyAsync(d_in, h_in.data(), 8 * sizeof(float),
+			cudaMemcpyHostToDevice, stream), "H2D tr3d");
+
+		KwTensorDesc in_d = make_nd_desc(d_in, KW_F32, {2, 2, 2});
+		KwTensorDesc out_d = make_nd_desc(d_out, KW_F32, {2, 2, 2});
+		const int32_t perm[3] = {1, 2, 0};
+		check_ok(kw_rt_transpose(&in_d, &out_d, perm, stream), "transpose 3d counterexample");
+		check_cuda(cudaMemcpyAsync(h_out.data(), d_out, 8 * sizeof(float),
+			cudaMemcpyDeviceToHost, stream), "D2H tr3d");
+		check_cuda(cudaStreamSynchronize(stream), "sync tr3d");
+
+		if (h_out != h_exp) {
+			std::fprintf(stderr, "FAIL: transpose 3d [2,2,2] perm=[1,2,0] mismatch\n");
+			std::exit(1);
+		}
+		cudaFree(d_in);
+		cudaFree(d_out);
+		std::printf("[PASS] %-28s ([2,2,2] perm=[1,2,0])\n", "transpose_3d_counterexample");
+	}
+
+	// 3. 4D FP16 MHA 往返 [2, 17, 8, 64] <-> [2, 8, 17, 64] 逐比特一致
+	{
+		const int64_t B = 2, S = 17, H = 8, D = 64;
+		const size_t total = static_cast<size_t>(B * S * H * D);
+		const size_t bytes = total * sizeof(uint16_t);
+		std::vector<uint16_t> h_in(total), h_out(total, 0);
+		for (size_t i = 0; i < total; ++i)
+			h_in[i] = static_cast<uint16_t>((i * 29 + 7) & 0xFFFF);
+
+		void *d_in = nullptr, *d_mid = nullptr, *d_out = nullptr;
+		check_cuda(cudaMalloc(&d_in, bytes), "malloc tr4d in");
+		check_cuda(cudaMalloc(&d_mid, bytes), "malloc tr4d mid");
+		check_cuda(cudaMalloc(&d_out, bytes), "malloc tr4d out");
+		check_cuda(cudaMemcpyAsync(d_in, h_in.data(), bytes,
+			cudaMemcpyHostToDevice, stream), "H2D tr4d");
+
+		KwTensorDesc in_d = make_nd_desc(d_in, KW_F16, {B, S, H, D});
+		KwTensorDesc mid_d = make_nd_desc(d_mid, KW_F16, {B, H, S, D});
+		KwTensorDesc out_d = make_nd_desc(d_out, KW_F16, {B, S, H, D});
+		const int32_t perm[4] = {0, 2, 1, 3};
+		check_ok(kw_rt_transpose(&in_d, &mid_d, perm, stream), "transpose 4d f16 fwd");
+		check_ok(kw_rt_transpose(&mid_d, &out_d, perm, stream), "transpose 4d f16 inv");
+		check_cuda(cudaMemcpyAsync(h_out.data(), d_out, bytes,
+			cudaMemcpyDeviceToHost, stream), "D2H tr4d");
+		check_cuda(cudaStreamSynchronize(stream), "sync tr4d");
+
+		if (h_out != h_in) {
+			std::fprintf(stderr, "FAIL: transpose 4d f16 roundtrip bit mismatch\n");
+			std::exit(1);
+		}
+		cudaFree(d_in);
+		cudaFree(d_mid);
+		cudaFree(d_out);
+		std::printf("[PASS] %-28s ([2,17,8,64] f16 bit-exact)\n", "transpose_4d_mha_roundtrip");
+	}
+
+	// 4. 非法参数与不支持类型护栏（6 项）
+	{
+		void *d_a = nullptr, *d_b = nullptr;
+		check_cuda(cudaMalloc(&d_a, 1024), "malloc tr guard a");
+		check_cuda(cudaMalloc(&d_b, 1024), "malloc tr guard b");
+		const int32_t p2[2] = {1, 0};
+		const int32_t p_dup[3] = {0, 2, 2};
+
+		KwTensorDesc d_1d = make_1d_f32(d_a, 16);
+		KwTensorDesc d_1d_b = make_1d_f32(d_b, 16);
+		KwTensorDesc d_2d_a = make_2d_f32(d_a, 4, 8);
+		KwTensorDesc d_2d_b = make_2d_f32(d_b, 8, 4);
+		KwTensorDesc d_2d_bad = make_2d_f32(d_b, 4, 8);
+		KwTensorDesc d_2d_f16 = make_2d_f16(d_b, 8, 4);
+		KwTensorDesc d_3d_a = make_nd_desc(d_a, KW_F32, {2, 2, 2});
+		KwTensorDesc d_3d_b = make_nd_desc(d_b, KW_F32, {2, 2, 2});
+
+		if (kw_rt_transpose(&d_2d_a, &d_2d_b, nullptr, stream) != KW_ERR_INVALID_ARG ||
+			kw_rt_transpose(&d_2d_a, &d_2d_a, p2, stream) != KW_ERR_INVALID_ARG ||
+			kw_rt_transpose(&d_1d, &d_1d_b, p2, stream) != KW_ERR_INVALID_ARG ||
+			kw_rt_transpose(&d_3d_a, &d_3d_b, p_dup, stream) != KW_ERR_INVALID_ARG ||
+			kw_rt_transpose(&d_2d_a, &d_2d_bad, p2, stream) != KW_ERR_INVALID_ARG ||
+			kw_rt_transpose(&d_2d_a, &d_2d_f16, p2, stream) != KW_ERR_UNSUPPORTED) {
+			std::fprintf(stderr, "FAIL: transpose invalid-arg guard failed\n");
+			std::exit(1);
+		}
+		cudaFree(d_a);
+		cudaFree(d_b);
+		std::printf("[PASS] %-28s (6 guards)\n", "transpose_invalid_arg_guards");
+	}
+}
+
+void run_v4_1_4_fp16_elemwise_cases(cudaStream_t stream) {
+	const int64_t B = 2, S = 17, H = 64;
+	const size_t total = static_cast<size_t>(B * S * H);
+	const size_t bytes = total * sizeof(half);
+	std::vector<half> h_gate(total), h_up(total);
+	for (size_t i = 0; i < total; ++i) {
+		h_gate[i] = __float2half_rn(static_cast<float>(static_cast<int>(i % 23) - 11) * 0.25f);
+		h_up[i] = __float2half_rn(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.25f);
+	}
+	// 显式植入 V4 设计定稿中的舍入反例：gate=1.0, up=2.5 -> 必须为 1.8271484375 而非 1.828125。
+	h_gate[0] = __float2half_rn(1.0f);
+	h_up[0] = __float2half_rn(2.5f);
+
+	void *d_gate = nullptr, *d_up = nullptr, *d_silu = nullptr, *d_unfused = nullptr,
+		*d_fused = nullptr, *d_add = nullptr;
+	check_cuda(cudaMalloc(&d_gate, bytes), "malloc fp16 gate");
+	check_cuda(cudaMalloc(&d_up, bytes), "malloc fp16 up");
+	check_cuda(cudaMalloc(&d_silu, bytes), "malloc fp16 silu");
+	check_cuda(cudaMalloc(&d_unfused, bytes), "malloc fp16 unfused");
+	check_cuda(cudaMalloc(&d_fused, bytes), "malloc fp16 fused");
+	check_cuda(cudaMalloc(&d_add, bytes), "malloc fp16 add");
+
+	check_cuda(cudaMemcpyAsync(d_gate, h_gate.data(), bytes, cudaMemcpyHostToDevice, stream), "H2D gate");
+	check_cuda(cudaMemcpyAsync(d_up, h_up.data(), bytes, cudaMemcpyHostToDevice, stream), "H2D up");
+
+	KwTensorDesc desc_gate = make_nd_desc(d_gate, KW_F16, {B, S, H});
+	KwTensorDesc desc_up = make_nd_desc(d_up, KW_F16, {B, S, H});
+	KwTensorDesc desc_silu = make_nd_desc(d_silu, KW_F16, {B, S, H});
+	KwTensorDesc desc_unfused = make_nd_desc(d_unfused, KW_F16, {B, S, H});
+	KwTensorDesc desc_fused = make_nd_desc(d_fused, KW_F16, {B, S, H});
+	KwTensorDesc desc_add = make_nd_desc(d_add, KW_F16, {B, S, H});
+
+	check_ok(kw_rt_silu(&desc_gate, &desc_silu, stream), "silu fp16");
+	check_ok(kw_rt_mul(&desc_silu, &desc_up, &desc_unfused, stream), "mul fp16");
+	check_ok(kw_rt_silu_mul(&desc_gate, &desc_up, &desc_fused, stream), "silu_mul fp16");
+	check_ok(kw_rt_add(&desc_fused, &desc_gate, &desc_add, stream), "add fp16");
+
+	std::vector<uint16_t> h_unfused_bits(total), h_fused_bits(total);
+	std::vector<half> h_fused(total), h_add(total);
+	check_cuda(cudaMemcpyAsync(h_unfused_bits.data(), d_unfused, bytes, cudaMemcpyDeviceToHost, stream), "D2H unfused");
+	check_cuda(cudaMemcpyAsync(h_fused_bits.data(), d_fused, bytes, cudaMemcpyDeviceToHost, stream), "D2H fused");
+	check_cuda(cudaMemcpyAsync(h_fused.data(), d_fused, bytes, cudaMemcpyDeviceToHost, stream), "D2H fused half");
+	check_cuda(cudaMemcpyAsync(h_add.data(), d_add, bytes, cudaMemcpyDeviceToHost, stream), "D2H add");
+	check_cuda(cudaStreamSynchronize(stream), "sync fp16 elemwise");
+
+	if (h_unfused_bits != h_fused_bits) {
+		std::fprintf(stderr, "FAIL: fp16 silu_mul fused vs unfused bit mismatch\n");
+		std::exit(1);
+	}
+	const float boundary_val = __half2float(h_fused[0]);
+	if (boundary_val != 1.8271484375f) {
+		std::fprintf(stderr, "FAIL: fp16 silu_mul boundary got %.9f, expected 1.8271484375\n", boundary_val);
+		std::exit(1);
+	}
+	for (size_t i = 0; i < total; ++i) {
+		const float exp_add = __half2float(__float2half_rn(
+			__half2float(h_fused[i]) + __half2float(h_gate[i])));
+		if (__half2float(h_add[i]) != exp_add) {
+			std::fprintf(stderr, "FAIL: fp16 add mismatch at %zu\n", i);
+			std::exit(1);
+		}
+	}
+
+	cudaFree(d_gate);
+	cudaFree(d_up);
+	cudaFree(d_silu);
+	cudaFree(d_unfused);
+	cudaFree(d_fused);
+	cudaFree(d_add);
+	std::printf("[PASS] %-28s ([2,17,64] bit-exact, boundary=%.9f)\n",
+		"v4_1_4_fp16_elemwise", boundary_val);
 }
 
 }  // namespace
@@ -679,7 +903,9 @@ int main() {
 	run_softmax_fp32_case("softmax_fp32_online_vec4", 32, 2048, 0, stream);
 	run_softmax_fp32_case("softmax_fp32_unaligned_fb", 16, 1024, 4, stream);
 	run_softmax_fp16_case("softmax_fp16_odd_block", 37, 1027, stream);
+	run_transpose_cases(stream);
 	run_v3_2_invalid_arg_cases(stream);
+	run_v4_1_4_fp16_elemwise_cases(stream);
 
 	check_cuda(cudaStreamDestroy(stream), "destroy stream");
 	std::printf("All KernelWeave CUDA Runtime unit tests passed!\n");

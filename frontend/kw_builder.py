@@ -318,6 +318,128 @@ class KwIRBuilder:
 		self._body_lines.append(f"\t\t{out_ssa} = kw.softmax {cur.ssa} : {ty_str} -> {ty_str}")
 		return KwValue(ssa=out_ssa, shape=cur.shape, dtype=cur.dtype)
 
+	def emit_reshape(self, x: KwValue, target_shape: Sequence[int], ctx: str = "reshape") -> KwValue:
+		dims, dt = validate_static_shape_dtype(target_shape, x.dtype, ctx, self.frontend_tag)
+		src_elems = 1
+		for d in x.shape:
+			src_elems *= d
+		dst_elems = 1
+		for d in dims:
+			dst_elems *= d
+		if src_elems != dst_elems:
+			raise ValueError(
+				f"[{self.frontend_tag}] {ctx} element count mismatch: "
+				f"{list(x.shape)} ({src_elems}) -> {list(dims)} ({dst_elems})"
+			)
+		if dims == x.shape:
+			return x
+		out_ssa = self.next_ssa("reshape")
+		src_ty = format_tensor_type(x.shape, dt)
+		dst_ty = format_tensor_type(dims, dt)
+		self._body_lines.append(f"\t\t{out_ssa} = kw.reshape {x.ssa} : {src_ty} -> {dst_ty}")
+		return KwValue(ssa=out_ssa, shape=dims, dtype=dt)
+
+	def emit_transpose(self, x: KwValue, perm: Sequence[int], ctx: str = "transpose") -> KwValue:
+		rank = len(x.shape)
+		if rank < 2 or rank > 4:
+			raise ValueError(f"[{self.frontend_tag}] {ctx} requires 2D-4D input, got {list(x.shape)}")
+		perm_t = tuple(int(p) for p in perm)
+		if len(perm_t) != rank or sorted(perm_t) != list(range(rank)):
+			raise ValueError(f"[{self.frontend_tag}] {ctx} invalid permutation {list(perm_t)} for rank {rank}")
+		if perm_t == tuple(range(rank)):
+			return x
+		out_shape = tuple(x.shape[p] for p in perm_t)
+		out_ssa = self.next_ssa("transpose")
+		src_ty = format_tensor_type(x.shape, x.dtype)
+		dst_ty = format_tensor_type(out_shape, x.dtype)
+		if rank == 2 and perm_t == (1, 0):
+			self._body_lines.append(f"\t\t{out_ssa} = kw.transpose {x.ssa} : {src_ty} -> {dst_ty}")
+		else:
+			perm_str = ", ".join(str(p) for p in perm_t)
+			self._body_lines.append(
+				f"\t\t{out_ssa} = kw.transpose {x.ssa} {{perm = array<i64: {perm_str}>}} : {src_ty} -> {dst_ty}"
+			)
+		return KwValue(ssa=out_ssa, shape=out_shape, dtype=x.dtype)
+
+	def emit_linear(
+		self,
+		x: KwValue,
+		w_sym: str,
+		w_arr: np.ndarray,
+		w_dtype: str,
+		w_layout: str,
+		b_sym: Optional[str] = None,
+		b_arr: Optional[np.ndarray] = None,
+		ctx: str = "linear",
+		output_dtype: Optional[str] = None,
+	) -> KwValue:
+		if len(x.shape) < 2 or len(x.shape) > 4:
+			raise ValueError(f"[{self.frontend_tag}] Linear '{ctx}' requires 2D-4D input, got {list(x.shape)}")
+		if w_layout not in ("NK", "KN"):
+			raise ValueError(f"[{self.frontend_tag}] Linear '{ctx}' expects layout 'NK' or 'KN', got '{w_layout}'")
+
+		lead_shape = x.shape[:-1]
+		x_2d = x
+		if len(x.shape) > 2:
+			flat_m = 1
+			for d in lead_shape:
+				flat_m *= d
+			# 多维连续 Linear 折叠前导维到 2D，直接复用 V2/V3 预打包、成本模型与 WMMA 核。
+			x_2d = self.emit_reshape(x, (flat_m, x.shape[-1]), ctx=f"Linear '{ctx}' flatten")
+
+		w_shape, w_dt = self.declare_weight(w_sym, w_arr, w_dtype, w_layout)
+		x_aligned = self.emit_cast_if_needed(x_2d, w_dt)
+		w_val = self.emit_get_weight(w_sym, w_shape, w_dt, ssa_prefix="w")
+		transpose_b = (w_layout == "NK")
+		cur = self.emit_matmul(x_aligned, w_val, transpose_b=transpose_b, ctx=f"Linear '{ctx}'")
+
+		if b_arr is not None:
+			if b_sym is None:
+				raise ValueError(f"[{self.frontend_tag}] Linear '{ctx}' has bias array without symbol name")
+			b_shape, _ = self.declare_weight(b_sym, b_arr, "f32", "1D")
+			b_val = self.emit_get_weight(b_sym, b_shape, "f32", ssa_prefix="b")
+			cur = self.emit_bias_add(cur, b_val, ctx=f"Linear bias '{ctx}'")
+
+		if output_dtype is not None:
+			validate_static_shape_dtype(cur.shape, output_dtype, f"Linear '{ctx}' output", self.frontend_tag)
+			cur = self.emit_cast_if_needed(cur, output_dtype)
+
+		if len(x.shape) > 2:
+			cur = self.emit_reshape(cur, lead_shape + (cur.shape[-1],), ctx=f"Linear '{ctx}' unflatten")
+		return cur
+
+	def emit_silu(self, x: KwValue, target_dtype: str = "f32") -> KwValue:
+		_, dst_dt = validate_static_shape_dtype(x.shape, target_dtype, "silu", self.frontend_tag)
+		x_aligned = self.emit_cast_if_needed(x, dst_dt)
+		out_ssa = self.next_ssa("silu")
+		ty_str = format_tensor_type(x_aligned.shape, dst_dt)
+		self._body_lines.append(f"\t\t{out_ssa} = kw.silu {x_aligned.ssa} : {ty_str} -> {ty_str}")
+		return KwValue(ssa=out_ssa, shape=x_aligned.shape, dtype=dst_dt)
+
+	def emit_binary_elemwise(
+		self,
+		lhs: KwValue,
+		rhs: KwValue,
+		op_name: str,
+		ctx: str,
+		target_dtype: str = "f32",
+	) -> KwValue:
+		if op_name not in ("mul", "add"):
+			raise ValueError(f"[{self.frontend_tag}] Unsupported binary elemwise op '{op_name}' at {ctx}")
+		if lhs.shape != rhs.shape:
+			raise ValueError(
+				f"[{self.frontend_tag}] {ctx} does not support broadcasting: lhs={list(lhs.shape)}, rhs={list(rhs.shape)}"
+			)
+		_, dst_dt = validate_static_shape_dtype(lhs.shape, target_dtype, ctx, self.frontend_tag)
+		lhs_aligned = self.emit_cast_if_needed(lhs, dst_dt)
+		rhs_aligned = self.emit_cast_if_needed(rhs, dst_dt)
+		out_ssa = self.next_ssa(op_name)
+		ty_str = format_tensor_type(lhs_aligned.shape, dst_dt)
+		self._body_lines.append(
+			f"\t\t{out_ssa} = kw.{op_name} {lhs_aligned.ssa}, {rhs_aligned.ssa} : ({ty_str}, {ty_str}) -> {ty_str}"
+		)
+		return KwValue(ssa=out_ssa, shape=lhs_aligned.shape, dtype=dst_dt)
+
 	def set_outputs(self, values: Sequence[KwValue], output_dtype: Optional[str] = None) -> None:
 		if output_dtype is not None and output_dtype not in SUPPORTED_KW_DTYPES:
 			raise ValueError(

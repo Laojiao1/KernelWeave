@@ -209,4 +209,30 @@ def KWRT_BiasReluCastOp : KWRT_Op<"bias_relu_cast"> {
 		"`(` type($input) `,` type($bias) `,` type($dst) `,` type($stream) `)`";
 }
 
+// 零拷贝连续缓冲视图重解释：不申请也不释放显存，仅携带新的静态 Tensor 形状类型。
+// 注意：返回缓冲与输入共享同一底层设备裸指针，严禁标注 Pure，避免 DCE/CSE 随意移动或合并。
+def KWRT_ReshapeViewOp : KWRT_Op<"reshape_view"> {
+	let summary = "Reinterpret a contiguous device buffer with a new static tensor shape";
+	let arguments = (ins KWRT_BufferType:$input);
+	let results = (outs KWRT_BufferType:$result);
+	let hasVerifier = 1;
+	let assemblyFormat = "$input attr-dict `:` `(` type($input) `)` `->` type($result)";
+}
+
+// DPS 风格 2D～4D 连续张量转置：写入 dst 缓冲（对应 kw_rt_transpose）。
+// 注意：向 dst 显存写入具有副作用，严禁标注 Pure。
+def KWRT_TransposeOp : KWRT_Op<"transpose"> {
+	let summary = "Launch runtime 2D-4D contiguous transpose kernel writing into dst buffer";
+	let arguments = (ins
+		KWRT_BufferType:$input,
+		KWRT_BufferType:$dst,
+		KWRT_StreamType:$stream,
+		DefaultValuedAttr<DenseI64ArrayAttr, "{1, 0}">:$perm
+	);
+	let hasVerifier = 1;
+	let assemblyFormat =
+		"$input `,` $dst `,` $stream attr-dict `:` "
+		"`(` type($input) `,` type($dst) `,` type($stream) `)`";
+}
+
 #endif // KERNELWEAVE_DIALECT_KWRT_KWRTOPS_TD

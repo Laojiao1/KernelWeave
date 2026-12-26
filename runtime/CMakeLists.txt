@@ -17,6 +17,7 @@ add_library(kernelweave_cuda_rt SHARED
     "${KW_ROOT}/lib/Runtime/kernels/gemm_kernels.cu"
     "${KW_ROOT}/lib/Runtime/kernels/elemwise_kernels.cu"
     "${KW_ROOT}/lib/Runtime/kernels/softmax_kernels.cu"
+    "${KW_ROOT}/lib/Runtime/kernels/transpose_kernels.cu"
 )
 target_include_directories(kernelweave_cuda_rt PUBLIC "${KW_ROOT}/include")
 target_link_libraries(kernelweave_cuda_rt PRIVATE CUDA::cudart)

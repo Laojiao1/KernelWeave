@@ -76,6 +76,7 @@ int32_t kw_rt_mul(const KwTensorDesc* lhs, const KwTensorDesc* rhs, const KwTens
 int32_t kw_rt_add(const KwTensorDesc* lhs, const KwTensorDesc* rhs, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_silu_mul(const KwTensorDesc* gate, const KwTensorDesc* up, const KwTensorDesc* output, void* stream);
 int32_t kw_rt_softmax(const KwTensorDesc* input, const KwTensorDesc* output, void* stream);
+int32_t kw_rt_transpose(const KwTensorDesc* input, const KwTensorDesc* output, const int32_t* perm, void* stream);
 
 // 4. model.so 导出的统一推理入口签名（采用数组传参，后续多输入模型无需重编 kw-run）
 // V3 起在 stream 前新增调用方预分配并持有的 workspace 裸指针与字节容量。

@@ -18,7 +18,7 @@ struct FuseSiluMulPattern : public OpRewritePattern<MulOp> {
 
 	LogicalResult matchAndRewrite(MulOp mulOp, PatternRewriter &rewriter) const override {
 		auto inType = llvm::cast<RankedTensorType>(mulOp.getResult().getType());
-		if (!inType.getElementType().isF32())
+		if (!inType.getElementType().isF32() && !inType.getElementType().isF16())
 			return failure();
 
 		// 优先尝试 lhs 为 silu；不满足单消费者时再尝试 rhs，确保交换律两边都能融合。

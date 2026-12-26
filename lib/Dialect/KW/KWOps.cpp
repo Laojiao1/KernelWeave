@@ -21,8 +21,8 @@ bool isStaticPositiveTensor(RankedTensorType type) {
 	return true;
 }
 
-// 复用校验：FP32 一元逐元素算子（rank 1..4 对齐 KwTensorDesc ABI，静态正维度）。
-LogicalResult verifyF32ElemwiseUnary(Operation *op, RankedTensorType inType, RankedTensorType resType) {
+// 复用校验：同精度 f32/f16 一元逐元素算子（rank 1..4 对齐 KwTensorDesc ABI，静态正维度）。
+LogicalResult verifyElemwiseUnary(Operation *op, RankedTensorType inType, RankedTensorType resType) {
 	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(resType))
 		return op->emitOpError("input and result must have static positive dimensions");
 	if (inType.getRank() < 1 || inType.getRank() > 4)
@@ -30,13 +30,13 @@ LogicalResult verifyF32ElemwiseUnary(Operation *op, RankedTensorType inType, Ran
 			<< inType.getRank();
 	if (inType != resType)
 		return op->emitOpError("result type must match input type");
-	if (!inType.getElementType().isF32())
-		return op->emitOpError("currently only supports f32 tensors");
+	if (!inType.getElementType().isF32() && !inType.getElementType().isF16())
+		return op->emitOpError("only supports f32 or f16 tensors");
 	return success();
 }
 
-// 复用校验：FP32 二元逐元素算子（同 shape、同 dtype，拒绝隐式广播）。
-LogicalResult verifyF32ElemwiseBinary(Operation *op, RankedTensorType lhsType,
+// 复用校验：同精度 f32/f16 二元逐元素算子（同 shape、同 dtype，拒绝混精度与隐式广播）。
+LogicalResult verifyElemwiseBinary(Operation *op, RankedTensorType lhsType,
 	RankedTensorType rhsType, RankedTensorType resType) {
 	if (!isStaticPositiveTensor(lhsType) || !isStaticPositiveTensor(rhsType) ||
 		!isStaticPositiveTensor(resType))
@@ -46,23 +46,74 @@ LogicalResult verifyF32ElemwiseBinary(Operation *op, RankedTensorType lhsType,
 			<< lhsType.getRank();
 	if (lhsType != rhsType || lhsType != resType)
 		return op->emitOpError("operands and result must have identical shape and element type");
-	if (!lhsType.getElementType().isF32())
-		return op->emitOpError("currently only supports f32 tensors");
+	if (!lhsType.getElementType().isF32() && !lhsType.getElementType().isF16())
+		return op->emitOpError("only supports f32 or f16 tensors");
 	return success();
 }
 
-// 连续两次 2D 转置互逆：kw.transpose(kw.transpose(%x)) -> %x。
-// 注意绝不手动 erase 内层 transpose，交由贪心改写驱动按剩余 SSA 使用计数安全处理。
-struct CancelDoubleTransposePattern : public OpRewritePattern<TransposeOp> {
+// 判断置换数组是否为恒等置换 [0, 1, ..., rank-1]。
+bool isIdentityPerm(ArrayRef<int64_t> perm) {
+	for (size_t i = 0; i < perm.size(); ++i) {
+		if (perm[i] != static_cast<int64_t>(i))
+			return false;
+	}
+	return true;
+}
+
+// 校验 perm 是否为 [0, rank) 的合法双射（无越界、无重复）。
+bool isValidPermutation(ArrayRef<int64_t> perm, int64_t rank) {
+	if (static_cast<int64_t>(perm.size()) != rank)
+		return false;
+	bool seen[4] = {false, false, false, false};
+	for (int64_t axis : perm) {
+		if (axis < 0 || axis >= rank || seen[axis])
+			return false;
+		seen[axis] = true;
+	}
+	return true;
+}
+
+// 恒等置换不改变任何数据排列，直接替换为原输入张量。
+struct FoldIdentityTransposePattern : public OpRewritePattern<TransposeOp> {
+	using OpRewritePattern<TransposeOp>::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(TransposeOp op, PatternRewriter &rewriter) const override {
+		if (!isIdentityPerm(op.getPerm()))
+			return failure();
+		rewriter.replaceOp(op, op.getInput());
+		return success();
+	}
+};
+
+// 连续两次转置组合置换：combined[i] = innerPerm[outerPerm[i]]。
+// 仅当 combined 为恒等置换时直接消除（允许 inner 有多消费者）；
+// 若非恒等，仅在 inner 独占（hasOneUse）时折叠为单次转置，避免凭空增加显存占用与计算量。
+struct ComposeChainedTransposePattern : public OpRewritePattern<TransposeOp> {
 	using OpRewritePattern<TransposeOp>::OpRewritePattern;
 
 	LogicalResult matchAndRewrite(TransposeOp outer, PatternRewriter &rewriter) const override {
 		auto inner = outer.getInput().getDefiningOp<TransposeOp>();
 		if (!inner)
 			return failure();
-		if (inner.getInput().getType() != outer.getResult().getType())
+		ArrayRef<int64_t> innerPerm = inner.getPerm();
+		ArrayRef<int64_t> outerPerm = outer.getPerm();
+		if (innerPerm.size() != outerPerm.size())
 			return failure();
-		rewriter.replaceOp(outer, inner.getInput());
+
+		SmallVector<int64_t, 4> combined;
+		combined.reserve(outerPerm.size());
+		for (int64_t axis : outerPerm)
+			combined.push_back(innerPerm[axis]);
+
+		if (isIdentityPerm(combined)) {
+			rewriter.replaceOp(outer, inner.getInput());
+			return success();
+		}
+		if (!inner->hasOneUse())
+			return failure();
+		rewriter.replaceOpWithNewOp<TransposeOp>(
+			outer, outer.getResult().getType(), inner.getInput(),
+			rewriter.getDenseI64ArrayAttr(combined));
 		return success();
 	}
 };
@@ -76,6 +127,37 @@ struct CancelIdentityCastPattern : public OpRewritePattern<CastOp> {
 		if (op.getInput().getType() != op.getResult().getType())
 			return failure();
 		rewriter.replaceOp(op, op.getInput());
+		return success();
+	}
+};
+
+// 恒等 reshape 无语义变化，直接消除：tensor<S> -> tensor<S> 替换为原值。
+struct FoldIdentityReshapePattern : public OpRewritePattern<ReshapeOp> {
+	using OpRewritePattern<ReshapeOp>::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(ReshapeOp op, PatternRewriter &rewriter) const override {
+		if (op.getInput().getType() != op.getResult().getType())
+			return failure();
+		rewriter.replaceOp(op, op.getInput());
+		return success();
+	}
+};
+
+// 连续 reshape(reshape(x)) 直接绕过内层视图，省去多余的元数据重解释节点。
+// 注意绝不手动 erase 内层 op，交由贪心改写驱动按 SSA 使用计数安全回收死节点。
+struct FoldChainedReshapePattern : public OpRewritePattern<ReshapeOp> {
+	using OpRewritePattern<ReshapeOp>::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(ReshapeOp outer, PatternRewriter &rewriter) const override {
+		auto inner = outer.getInput().getDefiningOp<ReshapeOp>();
+		if (!inner)
+			return failure();
+		if (inner.getInput().getType() == outer.getResult().getType()) {
+			rewriter.replaceOp(outer, inner.getInput());
+			return success();
+		}
+		rewriter.replaceOpWithNewOp<ReshapeOp>(
+			outer, outer.getResult().getType(), inner.getInput());
 		return success();
 	}
 };
@@ -142,19 +224,25 @@ LogicalResult TransposeOp::verify() {
 	auto outType = llvm::cast<RankedTensorType>(getResult().getType());
 	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(outType))
 		return emitOpError("input and result must have static positive dimensions");
-	if (inType.getRank() != 2 || outType.getRank() != 2)
-		return emitOpError("only 2D transpose is supported");
+	const int64_t rank = inType.getRank();
+	if (rank < 2 || rank > 4 || outType.getRank() != rank)
+		return emitOpError("transpose requires matching 2D-4D input and result tensors");
 	if (inType.getElementType() != outType.getElementType())
 		return emitOpError("input and result element types must match");
-	if (inType.getDimSize(0) != outType.getDimSize(1) ||
-		inType.getDimSize(1) != outType.getDimSize(0))
-		return emitOpError("result shape must be transposed input shape");
+
+	ArrayRef<int64_t> perm = getPerm();
+	if (!isValidPermutation(perm, rank))
+		return emitOpError("perm must be a valid permutation of [0, ") << rank << ")";
+	for (int64_t i = 0; i < rank; ++i) {
+		if (outType.getDimSize(i) != inType.getDimSize(perm[i]))
+			return emitOpError("result shape must be transposed input shape");
+	}
 	return success();
 }
 
 void TransposeOp::getCanonicalizationPatterns(RewritePatternSet &results,
 	MLIRContext *context) {
-	results.add<CancelDoubleTransposePattern>(context);
+	results.add<FoldIdentityTransposePattern, ComposeChainedTransposePattern>(context);
 }
 
 // ---------------------------------------------------------------------------
@@ -286,15 +374,40 @@ LogicalResult BiasReluOp::verify() {
 	return success();
 }
 
+// ---------------------------------------------------------------------------
+// ReshapeOp
+// ---------------------------------------------------------------------------
+LogicalResult ReshapeOp::verify() {
+	auto inType = llvm::cast<RankedTensorType>(getInput().getType());
+	auto resType = llvm::cast<RankedTensorType>(getResult().getType());
+	if (!isStaticPositiveTensor(inType) || !isStaticPositiveTensor(resType))
+		return emitOpError("input and result must have static positive dimensions");
+	// 与 ABI.h 中 KwTensorDesc.sizes[4]/strides[4] 对齐，两端均须为 1D～4D。
+	if (inType.getRank() < 1 || inType.getRank() > 4 ||
+		resType.getRank() < 1 || resType.getRank() > 4)
+		return emitOpError("rank must be between 1 and 4 to match KwTensorDesc ABI");
+	if (inType.getElementType() != resType.getElementType())
+		return emitOpError("input and result element types must match");
+	if (inType.getNumElements() != resType.getNumElements())
+		return emitOpError("result element count ") << resType.getNumElements()
+			<< " does not match input element count " << inType.getNumElements();
+	return success();
+}
+
+void ReshapeOp::getCanonicalizationPatterns(RewritePatternSet &results,
+	MLIRContext *context) {
+	results.add<FoldIdentityReshapePattern, FoldChainedReshapePattern>(context);
+}
+
 LogicalResult SiluOp::verify() {
-	return verifyF32ElemwiseUnary(
+	return verifyElemwiseUnary(
 		getOperation(),
 		llvm::cast<RankedTensorType>(getInput().getType()),
 		llvm::cast<RankedTensorType>(getResult().getType()));
 }
 
 LogicalResult MulOp::verify() {
-	return verifyF32ElemwiseBinary(
+	return verifyElemwiseBinary(
 		getOperation(),
 		llvm::cast<RankedTensorType>(getLhs().getType()),
 		llvm::cast<RankedTensorType>(getRhs().getType()),
@@ -302,7 +415,7 @@ LogicalResult MulOp::verify() {
 }
 
 LogicalResult AddOp::verify() {
-	return verifyF32ElemwiseBinary(
+	return verifyElemwiseBinary(
 		getOperation(),
 		llvm::cast<RankedTensorType>(getLhs().getType()),
 		llvm::cast<RankedTensorType>(getRhs().getType()),
@@ -310,7 +423,7 @@ LogicalResult AddOp::verify() {
 }
 
 LogicalResult SiluMulOp::verify() {
-	return verifyF32ElemwiseBinary(
+	return verifyElemwiseBinary(
 		getOperation(),
 		llvm::cast<RankedTensorType>(getGate().getType()),
 		llvm::cast<RankedTensorType>(getUp().getType()),

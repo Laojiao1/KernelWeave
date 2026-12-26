@@ -405,6 +405,17 @@ struct RTWorkspaceViewLowering : public OpConversionPattern<kw_rt::WorkspaceView
 	}
 };
 
+// kw_rt.reshape_view -> 零指令透传底层设备裸指针（新形状由下游算子在栈打包 KwTensorDesc 时填入）
+struct RTReshapeViewLowering : public OpConversionPattern<kw_rt::ReshapeViewOp> {
+	using OpConversionPattern::OpConversionPattern;
+
+	LogicalResult matchAndRewrite(kw_rt::ReshapeViewOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		rewriter.replaceOp(op, adaptor.getInput());
+		return success();
+	}
+};
+
 // kw_rt.gemm -> 栈打包 3 个 KwTensorDesc + llvm.call @kw_rt_gemm
 struct RTGemmLowering : public OpConversionPattern<kw_rt::GemmOp> {
 	RTGemmLowering(TypeConverter &tc, MLIRContext *ctx,
@@ -698,6 +709,52 @@ struct RTSoftmaxLowering : public OpConversionPattern<kw_rt::SoftmaxOp> {
 	const llvm::DenseMap<Operation *, Value> &statusSlots;
 };
 
+// kw_rt.transpose -> 栈打包 2 个 KwTensorDesc + [4 x i32] perm + llvm.call @kw_rt_transpose
+struct RTTransposeLowering : public OpConversionPattern<kw_rt::TransposeOp> {
+	RTTransposeLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, Value> &slots)
+		: OpConversionPattern(tc, ctx), statusSlots(slots) {}
+
+	LogicalResult matchAndRewrite(kw_rt::TransposeOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		Location loc = op.getLoc();
+		ModuleOp module = op->getParentOfType<ModuleOp>();
+		auto ptrTy = LLVM::LLVMPointerType::get(getContext());
+		auto i32Ty = rewriter.getI32Type();
+		auto i64Ty = rewriter.getI64Type();
+
+		auto inTy = llvm::cast<kw_rt::BufferType>(op.getInput().getType()).getTensorType();
+		auto dstTy = llvm::cast<kw_rt::BufferType>(op.getDst().getType()).getTensorType();
+		Value descIn = emitTensorDescOnStack(rewriter, loc, adaptor.getInput(), inTy);
+		Value descDst = emitTensorDescOnStack(rewriter, loc, adaptor.getDst(), dstTy);
+
+		// 置换数组固定按 4 个 i32 在主机栈上分配并传入，避免运行期堆分配且对 CUDA Graph 友好。
+		auto permArrTy = LLVM::LLVMArrayType::get(i32Ty, 4);
+		Value c1 = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, static_cast<int64_t>(1));
+		Value permPtr = rewriter.create<LLVM::AllocaOp>(loc, ptrTy, permArrTy, c1, /*alignment=*/4);
+		ArrayRef<int64_t> perm = op.getPerm();
+		for (int32_t i = 0; i < 4; ++i) {
+			const int64_t val = (i < static_cast<int32_t>(perm.size())) ? perm[i] : i;
+			Value slot = rewriter.create<LLVM::GEPOp>(
+				loc, ptrTy, permArrTy, permPtr, ArrayRef<LLVM::GEPArg>{0, i});
+			Value vAxis = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, val);
+			rewriter.create<LLVM::StoreOp>(loc, vAxis, slot);
+		}
+
+		LLVM::LLVMFuncOp callee = getOrDeclareExternFunc(
+			module, rewriter, loc, "kw_rt_transpose", i32Ty,
+			{ptrTy, ptrTy, ptrTy, ptrTy});
+		auto call = rewriter.create<LLVM::CallOp>(
+			loc, callee, ValueRange{descIn, descDst, permPtr, adaptor.getStream()});
+		accumulateStatus(rewriter, loc, statusSlots, op, call.getResult());
+
+		rewriter.eraseOp(op);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, Value> &statusSlots;
+};
+
 // 生成 model.so 对外唯一导出的 C 入口：
 //   int32_t kw_model_forward(const KwTensorDesc* inputs, int32_t num_inputs,
 //                            const KwTensorDesc* outputs, int32_t num_outputs,
@@ -834,12 +891,14 @@ struct LowerKWRTToLLVMPass
 		// 注册改写 Pattern
 		RewritePatternSet patterns(ctx);
 		patterns.add<FuncToLLVMLowering>(typeConverter, ctx, statusSlots); // func.func -> llvm.func
-		patterns.add<ArithConstantLowering, RTWorkspaceViewLowering>(typeConverter, ctx); // arith.constant -> LLVM::ConstantOp
+		patterns.add<ArithConstantLowering, 
+					RTWorkspaceViewLowering, 
+					RTReshapeViewLowering>(typeConverter, ctx); // arith.constant -> LLVM::ConstantOp
 		patterns.add<
 			ReturnToLLVMLowering, RTGetWeightLowering, RTAllocLowering,RTDeallocLowering, 
 			RTGemmLowering, RTBiasAddLowering, RTReluLowering, RTCastLowering, RTBiasReluLowering,
 			RTBiasReluCastLowering, RTSiluLowering, RTMulLowering, RTAddLowering, 
-			RTSiluMulLowering, RTSoftmaxLowering
+			RTSiluMulLowering, RTSoftmaxLowering, RTTransposeLowering
 			>(typeConverter, ctx, statusSlots);
 
 		// 跑全量转换 applyFullConversion，失败就标记 Pass 失败并提前返回

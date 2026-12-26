@@ -141,6 +141,19 @@ struct GetWeightOpLowering : public OpConversionPattern<GetWeightOp> {
 	}
 };
 
+// kw.reshape -> kw_rt.reshape_view（零拷贝元数据重解释，不插入 alloc/dealloc）
+struct ReshapeOpLowering : public OpConversionPattern<ReshapeOp> {
+	using OpConversionPattern::OpConversionPattern;
+
+	LogicalResult matchAndRewrite(ReshapeOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		rewriter.replaceOpWithNewOp<kw_rt::ReshapeViewOp>(
+			op, dstTy, adaptor.getInput());
+		return success();
+	}
+};
+
 // kw.matmul -> [kw_rt.alloc] + kw_rt.gemm
 struct MatMulOpLowering : public OpConversionPattern<MatMulOp> {
 	MatMulOpLowering(TypeConverter &tc, MLIRContext *ctx,
@@ -398,6 +411,29 @@ struct SoftmaxOpLowering : public OpConversionPattern<SoftmaxOp> {
 	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
 };
 
+// kw.transpose -> [kw_rt.alloc] + kw_rt.transpose
+struct TransposeOpLowering : public OpConversionPattern<TransposeOp> {
+	TransposeOpLowering(TypeConverter &tc, MLIRContext *ctx,
+		const llvm::DenseMap<Operation *, FuncLoweringInfo> &infoMap)
+		: OpConversionPattern(tc, ctx), funcInfoMap(infoMap) {}
+
+	LogicalResult matchAndRewrite(TransposeOp op, OpAdaptor adaptor,
+		ConversionPatternRewriter &rewriter) const override {
+		auto funcOp = op->getParentOfType<func::FuncOp>();
+		const FuncLoweringInfo &info = funcInfoMap.at(funcOp.getOperation());
+		Type dstTy = getTypeConverter()->convertType(op.getResult().getType());
+		Value dst = acquireDstBuffer(op, dstTy, info, rewriter);
+		Value stream = getStreamArg(op->getBlock());
+
+		rewriter.create<kw_rt::TransposeOp>(
+			op.getLoc(), adaptor.getInput(), dst, stream, op.getPermAttr());
+		rewriter.replaceOp(op, dst);
+		return success();
+	}
+
+	const llvm::DenseMap<Operation *, FuncLoweringInfo> &funcInfoMap;
+};
+
 // func.return %y -> func.return %c0_i32（状态码 0）
 struct ReturnOpLowering : public OpConversionPattern<func::ReturnOp> {
 	ReturnOpLowering(TypeConverter &tc, MLIRContext *ctx,
@@ -473,7 +509,7 @@ struct LowerKWToKWRTPass
 					if (defOp && defOp->hasOneUse() && 
 					llvm::isa<
 					MatMulOp, BiasAddOp, ReluOp, CastOp, BiasReluOp, BiasReluCastOp,
-					SiluOp, MulOp, AddOp, SiluMulOp, SoftmaxOp
+					SiluOp, MulOp, AddOp, SiluMulOp, SoftmaxOp, TransposeOp
 					>(defOp)) {
 						info.directOutputSlot[defOp] = idx; // 将结果直接写进第 idx 个输出缓冲 %out_idx，不造中间 buffer
 					}
@@ -511,12 +547,12 @@ struct LowerKWToKWRTPass
 
 		// 注册 Pattern 并启动转换
 		RewritePatternSet patterns(ctx); // 收集所有改写规则的容器
-		patterns.add<WeightOpLowering, GetWeightOpLowering>(typeConverter, ctx);
+		patterns.add<WeightOpLowering, GetWeightOpLowering, ReshapeOpLowering>(typeConverter, ctx);
 		patterns.add<FuncOpLowering>(typeConverter, ctx, funcInfoMap);
 		patterns.add<
 			MatMulOpLowering, BiasAddOpLowering, ReluOpLowering, 
 			CastOpLowering, BiasReluOpLowering, BiasReluCastOpLowering, SiluOpLowering, 
-			MulOpLowering, AddOpLowering, SiluMulOpLowering, 
+			MulOpLowering, AddOpLowering, SiluMulOpLowering, TransposeOpLowering,
 			SoftmaxOpLowering, ReturnOpLowering
 			>(typeConverter, ctx, funcInfoMap);
 
